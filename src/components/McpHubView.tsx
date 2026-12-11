@@ -44,6 +44,7 @@ interface McpHubViewProps {
   onSaveWorkspaceAsApp: (name: string, description: string) => Promise<void>;
   onOpenAppInWorkspace: (app: AccountApp) => Promise<void>;
   onDeleteApp: (appId: string) => Promise<void>;
+  onSyncAccountApps?: () => Promise<void>;
 }
 
 export const McpHubView: React.FC<McpHubViewProps> = ({
@@ -63,6 +64,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   onSaveWorkspaceAsApp,
   onOpenAppInWorkspace,
   onDeleteApp,
+  onSyncAccountApps,
 }) => {
   const [search, setSearch] = useState('');
   const [tokenLabel, setTokenLabel] = useState('');
@@ -414,6 +416,16 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                 Saved Account Apps ({accountApps.length})
               </h2>
+              {onSyncAccountApps && (
+                <button
+                  type="button"
+                  onClick={() => void onSyncAccountApps()}
+                  className="ml-2 inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  title="Recover and sync apps created via external AI agents (MCP)"
+                >
+                  Sync &amp; Recover MCP Apps
+                </button>
+              )}
             </div>
 
             <form

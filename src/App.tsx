@@ -781,6 +781,27 @@ export default function App() {
     }
   };
 
+  const handleSyncAccountApps = async () => {
+    if (!authUser) return;
+    try {
+      const idToken = await authUser.getIdToken();
+      const res = await fetch('/api/account/apps', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { apps: AccountApp[] };
+        if (Array.isArray(data.apps)) {
+          setAccountApps(data.apps);
+          for (const app of data.apps) {
+            await saveAccountAppToFirestore(authUser.uid, { ...app, ownerId: authUser.uid });
+          }
+        }
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Sync failed');
+    }
+  };
+
   const handleSendPrompt = async (
     prompt: string,
     options?: { deeperResearch?: boolean },
@@ -1130,6 +1151,7 @@ export default function App() {
               onSaveWorkspaceAsApp={handleSaveWorkspaceAsApp}
               onOpenAppInWorkspace={handleOpenAppInWorkspace}
               onDeleteApp={handleDeleteApp}
+              onSyncAccountApps={handleSyncAccountApps}
             />
           )}
 
