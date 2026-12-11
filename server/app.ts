@@ -66,6 +66,14 @@ import {
   isAllowedRequestOrigin,
   pushAppToGithubReal,
 } from './mcp/provider-oauth.ts';
+import {
+  readAiVaultAsync,
+  persistAiVaultAsync,
+  buildPublicAiProvidersStatus,
+  testAiProviderConnection,
+  PROVIDER_DEFAULTS,
+} from './harness/ai-providers.ts';
+import type { AiProviderId } from '../shared/types.ts';
 
 function ensureHydratedSession(
   id: string,
@@ -147,6 +155,63 @@ export function createApiApp(): express.Express {
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       vercel: Boolean(process.env.VERCEL),
     });
+  });
+
+  // AI Provider Vault & Custom API Keys
+  app.get('/api/ai/vault', async (req: Request, res: Response) => {
+    try {
+      const user = await resolveOptionalAccountUser(req);
+      const fbIdToken = extractBearerToken(req);
+      const vault = await readAiVaultAsync({ req, uid: user?.uid, fbIdToken });
+      const status = buildPublicAiProvidersStatus(vault);
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to read AI vault' });
+    }
+  });
+
+  app.post('/api/ai/vault', async (req: Request, res: Response) => {
+    try {
+      const user = await resolveOptionalAccountUser(req);
+      const fbIdToken = extractBearerToken(req);
+      const body = req.body as {
+        activeProvider?: AiProviderId;
+        entries?: Record<AiProviderId, { apiKey?: string; model?: string; baseUrl?: string; label?: string }>;
+      };
+      const vault = await readAiVaultAsync({ req, uid: user?.uid, fbIdToken });
+      if (body.activeProvider) vault.activeProvider = body.activeProvider;
+      if (body.entries) {
+        for (const [k, v] of Object.entries(body.entries)) {
+          const providerId = k as AiProviderId;
+          const existing = vault.entries[providerId] || { provider: providerId, apiKey: '', model: '' };
+          vault.entries[providerId] = {
+            ...existing,
+            ...(v.apiKey !== undefined ? { apiKey: v.apiKey } : {}),
+            ...(v.model !== undefined ? { model: v.model } : {}),
+            ...(v.baseUrl !== undefined ? { baseUrl: v.baseUrl } : {}),
+            ...(v.label !== undefined ? { label: v.label } : {}),
+          };
+        }
+      }
+      await persistAiVaultAsync(vault, { req, res, uid: user?.uid, fbIdToken });
+      const status = buildPublicAiProvidersStatus(vault);
+      res.json({ ok: true, ...status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to update AI vault' });
+    }
+  });
+
+  app.post('/api/ai/vault/test', async (req: Request, res: Response) => {
+    try {
+      const body = req.body as { provider: AiProviderId; apiKey: string; model: string; baseUrl?: string };
+      if (!body.provider || !body.apiKey) {
+        return res.status(400).json({ ok: false, error: 'Provider and API key are required.' });
+      }
+      const testRes = await testAiProviderConnection(body);
+      res.json(testRes);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'AI connection test failed' });
+    }
   });
 
   // OAuth 2.1 Discovery & Endpoints (RFC 9728, RFC 8414, RFC 7591 + PKCE S256)

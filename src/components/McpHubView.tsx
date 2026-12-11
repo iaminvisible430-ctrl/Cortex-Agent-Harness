@@ -103,6 +103,118 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [vercelTokenInput, setVercelTokenInput] = useState('');
   const [pendingVercelApp, setPendingVercelApp] = useState<AccountApp | null>(null);
 
+  const [aiVault, setAiVault] = useState<{
+    activeProvider: string;
+    activeModel: string;
+    providers: Record<string, { provider: string; label: string; configured: boolean; model: string; keyHint?: string; baseUrl?: string; error?: string }>;
+  } | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiKeyDrafts, setAiKeyDrafts] = useState<Record<string, string>>({});
+  const [aiModelDrafts, setAiModelDrafts] = useState<Record<string, string>>({});
+  const [aiBaseUrlDrafts, setAiBaseUrlDrafts] = useState<Record<string, string>>({});
+  const [aiTesting, setAiTesting] = useState<string | null>(null);
+  const [aiTestResult, setAiTestResult] = useState<{ provider: string; ok: boolean; message: string } | null>(null);
+
+  React.useEffect(() => {
+    let mounted = true;
+    async function loadAiVault() {
+      try {
+        const token = authUser ? await authUser.getIdToken() : null;
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch('/api/ai/vault', { headers });
+        if (res.ok && mounted) {
+          const data = await res.json();
+          setAiVault(data);
+          const models: Record<string, string> = {};
+          const baseUrls: Record<string, string> = {};
+          for (const [k, v] of Object.entries(data.providers || {})) {
+            models[k] = (v as any).model || '';
+            baseUrls[k] = (v as any).baseUrl || '';
+          }
+          setAiModelDrafts(models);
+          setAiBaseUrlDrafts(baseUrls);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    void loadAiVault();
+    return () => { mounted = false; };
+  }, [authUser]);
+
+  const handleSaveAiVault = async (provider: 'gemini' | 'openai' | 'claude' | 'custom') => {
+    setAiLoading(true);
+    setAiTestResult(null);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const res = await fetch('/api/ai/vault', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          activeProvider: provider,
+          entries: {
+            [provider]: {
+              apiKey: aiKeyDrafts[provider] !== undefined ? aiKeyDrafts[provider] : undefined,
+              model: aiModelDrafts[provider],
+              baseUrl: aiBaseUrlDrafts[provider],
+            },
+          },
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAiVault(data);
+        setAiKeyDrafts((prev) => ({ ...prev, [provider]: '' }));
+        setAiTestResult({ provider, ok: true, message: 'API key successfully saved to Vault.' });
+      } else {
+        const err = await res.json();
+        setAiTestResult({ provider, ok: false, message: err.error || 'Failed to save API key.' });
+      }
+    } catch (err) {
+      setAiTestResult({ provider, ok: false, message: err instanceof Error ? err.message : 'Network error' });
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const handleTestAiConnection = async (provider: 'gemini' | 'openai' | 'claude' | 'custom') => {
+    setAiTesting(provider);
+    setAiTestResult(null);
+    try {
+      const keyToTest = aiKeyDrafts[provider]?.trim() || (aiVault?.providers[provider]?.configured ? '(stored)' : '');
+      if (!keyToTest) {
+        setAiTestResult({ provider, ok: false, message: 'Please enter an API key to test.' });
+        setAiTesting(null);
+        return;
+      }
+      const token = authUser ? await authUser.getIdToken() : null;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const res = await fetch('/api/ai/vault/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider,
+          apiKey: aiKeyDrafts[provider] || 'STORED_SECRET_PLACEHOLDER',
+          model: aiModelDrafts[provider],
+          baseUrl: aiBaseUrlDrafts[provider],
+        }),
+      });
+      const data = await res.json();
+      setAiTestResult({ provider, ok: data.ok, message: data.message || data.error || 'Test finished' });
+    } catch (err) {
+      setAiTestResult({ provider, ok: false, message: err instanceof Error ? err.message : 'Test failed' });
+    } finally {
+      setAiTesting(null);
+    }
+  };
+
   const {
     status: providerStatus,
     loadingProvider,
@@ -860,6 +972,113 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* AI Provider Vault & Custom API Keys */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-4 dark:border-slate-800 dark:bg-[#111827]">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-[#7C68EE]" />
+              <div>
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  AI Provider Vault &amp; Custom API Keys (Gemini, OpenAI, Claude, Custom)
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Input your personal AI provider API keys to run high-level agent tasks and MCP workflows directly with your favorite AI models.
+                </p>
+              </div>
+            </div>
+
+            {aiTestResult && (
+              <div className={`rounded-xl p-3 text-xs ${aiTestResult.ok ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-rose-50 text-rose-800 dark:bg-rose-950/30 dark:text-rose-300'}`}>
+                {aiTestResult.message}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {(['gemini', 'openai', 'claude', 'custom'] as const).map((provider) => {
+                const pInfo = aiVault?.providers?.[provider];
+                const isActive = aiVault?.activeProvider === provider;
+                const isTesting = aiTesting === provider;
+                const label = provider === 'gemini' ? 'Google Gemini' : provider === 'openai' ? 'OpenAI (GPT)' : provider === 'claude' ? 'Anthropic (Claude)' : 'Custom OpenAI-Compatible Endpoint';
+                const defaultModel = provider === 'gemini' ? 'gemini-2.5-flash' : provider === 'openai' ? 'gpt-4o' : provider === 'claude' ? 'claude-sonnet-4-20250514' : 'gpt-4o-mini';
+
+                return (
+                  <div key={provider} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3 dark:border-slate-800 dark:bg-slate-900/50">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">{label}</span>
+                        {isActive && (
+                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300">
+                            Active
+                          </span>
+                        )}
+                        {pInfo?.configured && (
+                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[9.5px] text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300">
+                            {pInfo.keyHint ? `Key (${pInfo.keyHint})` : 'Configured'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2 text-xs">
+                      <div>
+                        <label className="block mb-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">API Key / Secret</label>
+                        <input
+                          type="password"
+                          placeholder={pInfo?.configured ? '(Key stored - type to update)' : 'Paste API key...'}
+                          value={aiKeyDrafts[provider] ?? ''}
+                          onChange={(e) => setAiKeyDrafts((prev) => ({ ...prev, [provider]: e.target.value }))}
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 font-mono"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block mb-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">Model</label>
+                          <input
+                            type="text"
+                            value={aiModelDrafts[provider] ?? defaultModel}
+                            onChange={(e) => setAiModelDrafts((prev) => ({ ...prev, [provider]: e.target.value }))}
+                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 font-mono"
+                          />
+                        </div>
+                        {provider === 'custom' && (
+                          <div>
+                            <label className="block mb-1 text-[11px] font-medium text-slate-600 dark:text-slate-400">Base URL</label>
+                            <input
+                              type="text"
+                              placeholder="https://api.groq.com/openai/v1"
+                              value={aiBaseUrlDrafts[provider] ?? ''}
+                              onChange={(e) => setAiBaseUrlDrafts((prev) => ({ ...prev, [provider]: e.target.value }))}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 font-mono"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1">
+                        <button
+                          type="button"
+                          disabled={isTesting}
+                          onClick={() => void handleTestAiConnection(provider)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <span>{isTesting ? 'Testing...' : 'Test Connection'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={aiLoading}
+                          onClick={() => void handleSaveAiVault(provider)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE]"
+                        >
+                          <span>Save to Vault</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {accountApps.length === 0 ? (
