@@ -1,0 +1,112 @@
+import type { AgentPresetId, PresetDefinition, WorkspaceFile } from '../../shared/types.ts';
+
+export const PRESETS: Record<AgentPresetId, PresetDefinition> = {
+  standard: {
+    id: 'standard',
+    name: 'Standard',
+    tagline: 'Full 40+ tool native & MCP loop',
+    description:
+      'Complete Cortex composition with Google Search grounding, URL/research context, partial-file editors, code intelligence, terminal sandbox, 16-server MCP Hub, checkpoints, memory, and runtime inspection.',
+    toolMode: 'native',
+    plugins: [
+      'core/system-prompt',
+      'core/tools-native',
+      'core/guard',
+      'fs/workspace',
+      'fs/partial-edit',
+      'code/intelligence',
+      'web/research',
+      'compute/data-tools',
+      'sandbox/terminal',
+      'mcp/hub',
+      'todo/tracker',
+      'plan/collaboration',
+      'context/memory',
+      'extensions/cordis-inspect',
+    ],
+    highlightedTools: [
+      'google_search',
+      'terminal_exec',
+      'mcp_call',
+      'account_create_app',
+      'patch_file_lines',
+      'multi_edit_file',
+      'bundle_check',
+      'extract_symbols',
+      'checkpoint_create',
+      'save_memory',
+    ],
+  },
+  ptc: {
+    id: 'ptc',
+    name: 'PTC Code Mode',
+    tagline: 'Programmatic tool execution',
+    description:
+      'Binds all mounted Cortex tools, terminal sandbox, and MCP servers into a sandboxed JavaScript runtime (`run_code`) for multi-step execution.',
+    toolMode: 'ptc',
+    plugins: [
+      'core/system-prompt',
+      'core/tools-ptc',
+      'core/guard',
+      'fs/workspace',
+      'fs/partial-edit',
+      'code/intelligence',
+      'web/research',
+      'compute/data-tools',
+      'sandbox/terminal',
+      'mcp/hub',
+      'todo/tracker',
+      'context/memory',
+      'extensions/cordis-inspect',
+    ],
+    highlightedTools: ['run_code', 'terminal_exec', 'mcp_call', 'google_search', 'todo_write'],
+  },
+  minimal: {
+    id: 'minimal',
+    name: 'Minimal',
+    tagline: 'Lean read, write & memory loop',
+    description:
+      'Streamlined composition with essential workspace file operations and persistent context memory.',
+    toolMode: 'native',
+    plugins: ['core/system-prompt', 'core/tools-native', 'core/guard', 'fs/workspace', 'context/memory'],
+    highlightedTools: ['list_files', 'read_file', 'write_file', 'save_memory', 'recall_memory'],
+  },
+  cordis: {
+    id: 'cordis',
+    name: 'Creator Mode',
+    tagline: 'Self-modifying plugin & MCP runtime',
+    description:
+      'Complete 44-tool native runtime with live Cordis self-modification, terminal sandbox, 16-server MCP Hub, account app builder, and precision file editing.',
+    toolMode: 'native',
+    plugins: [
+      'core/system-prompt',
+      'core/tools-native',
+      'core/guard',
+      'fs/workspace',
+      'fs/partial-edit',
+      'code/intelligence',
+      'web/research',
+      'compute/data-tools',
+      'sandbox/terminal',
+      'mcp/hub',
+      'todo/tracker',
+      'plan/collaboration',
+      'web/fetch',
+      'context/memory',
+      'extensions/cordis-inspect',
+      'extensions/cordis-creator',
+    ],
+    highlightedTools: [
+      'cordis_inspect',
+      'cordis_mount',
+      'terminal_exec',
+      'mcp_call',
+      'account_create_app',
+      'google_search',
+    ],
+  },
+};
+
+export function createEmptyWorkspace(): Record<string, WorkspaceFile> {
+  return {};
+}

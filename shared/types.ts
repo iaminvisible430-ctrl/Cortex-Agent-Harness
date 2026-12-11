@@ -1,0 +1,266 @@
+export type AgentPresetId = 'standard' | 'ptc' | 'minimal' | 'cordis';
+
+export type PermissionPreset = 'auto' | 'ask-writes' | 'read-only';
+
+export type ToolCategory =
+  | 'filesystem'
+  | 'editing'
+  | 'search'
+  | 'research'
+  | 'code'
+  | 'planning'
+  | 'memory'
+  | 'compute'
+  | 'terminal'
+  | 'mcp'
+  | 'runtime'
+  | 'cordis'
+  | 'custom';
+
+export interface PresetDefinition {
+  id: AgentPresetId;
+  name: string;
+  tagline: string;
+  description: string;
+  toolMode: 'native' | 'ptc';
+  plugins: string[];
+  highlightedTools: string[];
+}
+
+export interface PluginDescriptor {
+  id: string;
+  name: string;
+  packageName: string;
+  category: 'core' | 'tools' | 'context' | 'extension' | 'custom';
+  description: string;
+  inject: string[];
+  provides: string[];
+  tools: string[];
+  state: 'active' | 'unloaded' | 'failed';
+  scope: 'root' | 'agent';
+  removable: boolean;
+  sourceCode?: string;
+}
+
+export interface CustomPluginSpec {
+  id: string;
+  name: string;
+  description: string;
+  toolName: string;
+  toolDescription: string;
+  parameterName: string;
+  parameterDescription: string;
+  handlerCode: string;
+  enabled: boolean;
+  createdAt: number;
+}
+
+export interface WorkspaceFile {
+  path: string;
+  content: string;
+  language: string;
+  updatedAt: number;
+}
+
+export interface WorkspaceCheckpoint {
+  id: string;
+  name: string;
+  description: string;
+  fileCount: number;
+  files: Record<string, WorkspaceFile>;
+  createdAt: number;
+}
+
+export interface AccountApp {
+  id: string;
+  ownerId: string;
+  name: string;
+  description: string;
+  entryFile: string;
+  source: 'cortex' | 'mcp' | 'manual';
+  files: Record<string, WorkspaceFile>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface McpTokenMeta {
+  id: string;
+  ownerId: string;
+  label: string;
+  prefix: string;
+  tokenHash: string;
+  clientTarget: 'gemini' | 'gpt' | 'claude' | 'universal';
+  revoked: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface McpToolSummary {
+  name: string;
+  description: string;
+}
+
+export interface McpServerDefinition {
+  id: string;
+  name: string;
+  packageName: string;
+  category: string;
+  description: string;
+  authMode: 'signin' | 'token' | 'builtin';
+  requiresSignIn: boolean;
+  connected: boolean;
+  tools: McpToolSummary[];
+}
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  cwd: string;
+  timestamp: number;
+}
+
+export interface TodoItem {
+  id: string;
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+  priority?: 'low' | 'medium' | 'high';
+}
+
+export interface PlanState {
+  active: boolean;
+  title: string;
+  summary: string;
+  steps: string[];
+  approved: boolean;
+  updatedAt: number;
+}
+
+export interface MemoryEntry {
+  key: string;
+  value: string;
+  scope: 'global' | 'session';
+  pinned: boolean;
+  updatedAt: number;
+}
+
+export interface SavedPrompt {
+  id: string;
+  title: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface ToolCallRecord {
+  id: string;
+  name: string;
+  category: ToolCategory;
+  args: Record<string, unknown>;
+  status: 'pending_approval' | 'running' | 'completed' | 'denied' | 'error';
+  result?: string;
+  error?: string;
+  durationMs?: number;
+  requiresApproval?: boolean;
+  startedAt: number;
+}
+
+export interface ConversationMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking?: string;
+  toolCalls?: ToolCallRecord[];
+  createdAt: number;
+  turnNumber: number;
+  presetId: AgentPresetId;
+  model?: string;
+  durationMs?: number;
+}
+
+export interface TrajectoryEvent {
+  id: string;
+  timestamp: number;
+  turn: number;
+  step: number;
+  kind:
+    | 'turn_start'
+    | 'context_assembled'
+    | 'model_request'
+    | 'tool_call'
+    | 'approval_wait'
+    | 'tool_result'
+    | 'guard_warning'
+    | 'plugin_mounted'
+    | 'turn_end'
+    | 'error';
+  label: string;
+  detail?: string;
+  durationMs?: number;
+}
+
+export interface PromptSectionSnapshot {
+  id: string;
+  title: string;
+  pluginId: string;
+  chars: number;
+  content: string;
+}
+
+export interface PromptAssembly {
+  totalChars: number;
+  estimatedTokens: number;
+  sections: PromptSectionSnapshot[];
+  rendered: string;
+  assembledAt: number;
+}
+
+export interface SessionState {
+  id: string;
+  title: string;
+  presetId: AgentPresetId;
+  permissionPreset: PermissionPreset;
+  model: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: ConversationMessage[];
+  files: Record<string, WorkspaceFile>;
+  checkpoints: WorkspaceCheckpoint[];
+  todos: TodoItem[];
+  plan: PlanState;
+  memory: Record<string, MemoryEntry>;
+  customPlugins: CustomPluginSpec[];
+  plugins: PluginDescriptor[];
+  trajectory: TrajectoryEvent[];
+  lastPromptAssembly: PromptAssembly | null;
+  disabledTools: string[];
+  connectedMcpServers?: string[];
+}
+
+export interface ToolVerificationResult {
+  name: string;
+  category: ToolCategory;
+  isWrite: boolean;
+  status: 'passed' | 'failed';
+  durationMs: number;
+  detail: string;
+}
+
+export type StreamEvent =
+  | { type: 'turn/start'; turn: number; userMessage: ConversationMessage }
+  | { type: 'context/assembled'; assembly: PromptAssembly }
+  | { type: 'trajectory/event'; event: TrajectoryEvent }
+  | { type: 'assistant/delta'; messageId: string; delta: string; accumulated: string }
+  | { type: 'tool/call'; messageId: string; toolCall: ToolCallRecord }
+  | { type: 'tool/approval-required'; messageId: string; approvalId: string; toolCall: ToolCallRecord }
+  | { type: 'tool/result'; messageId: string; toolCall: ToolCallRecord }
+  | { type: 'todo/update'; todos: TodoItem[] }
+  | { type: 'plan/update'; plan: PlanState }
+  | { type: 'memory/update'; memory: Record<string, MemoryEntry>; globalMemory?: Record<string, MemoryEntry> }
+  | { type: 'workspace/update'; files: Record<string, WorkspaceFile>; checkpoints?: WorkspaceCheckpoint[] }
+  | { type: 'account/app-saved'; app: AccountApp }
+  | { type: 'cordis/update'; plugins: PluginDescriptor[]; customPlugins: CustomPluginSpec[] }
+  | { type: 'assistant/message'; message: ConversationMessage }
+  | { type: 'turn/end'; session: SessionState; reason: 'completed' | 'aborted' | 'max_steps' | 'error' }
+  | { type: 'error'; message: string };

@@ -1,0 +1,6 @@
+{
+  "name": "DeepSeek Harness Studio",
+  "description": "Cordis-powered agent harness runtime with reversible plugins, append-only session trajectories, sandboxed workspace tools, and Creator Mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

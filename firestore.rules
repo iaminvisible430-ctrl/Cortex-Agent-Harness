@@ -1,0 +1,156 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 256
+        && data.displayName is string && data.displayName.size() <= 128
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccountApp(data, userId, appId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'description', 'entryFile', 'source', 'files', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'description', 'entryFile', 'source', 'files', 'createdAt', 'updatedAt'])
+        && data.id == appId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && data.entryFile is string && data.entryFile.size() >= 1 && data.entryFile.size() <= 128
+        && data.source in ['cortex', 'mcp', 'manual']
+        && data.files is map && data.files.size() <= 50
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMcpToken(data, userId, tokenId) {
+      return data.keys().hasAll(['id', 'ownerId', 'label', 'prefix', 'tokenHash', 'clientTarget', 'revoked', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'label', 'prefix', 'tokenHash', 'clientTarget', 'revoked', 'createdAt', 'updatedAt'])
+        && data.id == tokenId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
+        && data.prefix is string && data.prefix.size() >= 4 && data.prefix.size() <= 32
+        && data.tokenHash is string && data.tokenHash.size() >= 32 && data.tokenHash.size() <= 128
+        && data.clientTarget in ['gemini', 'gpt', 'claude', 'universal']
+        && data.revoked is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemory(data, userId, memoryId) {
+      return data.keys().hasAll(['id', 'ownerId', 'key', 'value', 'pinned', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'key', 'value', 'pinned', 'createdAt', 'updatedAt'])
+        && data.id == memoryId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.key is string && data.key.size() >= 1 && data.key.size() <= 128
+        && data.value is string && data.value.size() <= 4000
+        && data.pinned is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /apps/{appId} {
+        allow get: if isValidId(userId) && isValidId(appId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(appId) && isOwner(userId)
+          && isValidAccountApp(incoming(), userId, appId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(appId) && isOwner(userId)
+          && isValidAccountApp(incoming(), userId, appId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'entryFile', 'source', 'files', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(appId) && isOwner(userId);
+      }
+
+      match /mcpTokens/{tokenId} {
+        allow get: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(tokenId) && isOwner(userId)
+          && isValidMcpToken(incoming(), userId, tokenId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(tokenId) && isOwner(userId)
+          && isValidMcpToken(incoming(), userId, tokenId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().tokenHash == existing().tokenHash
+          && incoming().prefix == existing().prefix
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'revoked', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(tokenId) && isOwner(userId);
+      }
+
+      match /memories/{memoryId} {
+        allow get: if isValidId(userId) && isValidId(memoryId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(memoryId) && isOwner(userId)
+          && isValidMemory(incoming(), userId, memoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(memoryId) && isOwner(userId)
+          && isValidMemory(incoming(), userId, memoryId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().key == existing().key
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['value', 'pinned', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(memoryId) && isOwner(userId);
+      }
+    }
+  }
+}

@@ -1,0 +1,1145 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
+import type {
+  AccountApp,
+  AgentPresetId,
+  CustomPluginSpec,
+  McpServerDefinition,
+  McpTokenMeta,
+  MemoryEntry,
+  PermissionPreset,
+  PresetDefinition,
+  SavedPrompt,
+  SessionState,
+  StreamEvent,
+  TerminalEntry,
+  ToolCallRecord,
+} from '../shared/types.ts';
+import { ChatWorkspace } from './components/ChatWorkspace.tsx';
+import { ExploreView } from './components/ExploreView.tsx';
+import { FilesView } from './components/FilesView.tsx';
+import { HistoryView } from './components/HistoryView.tsx';
+import { LibraryView } from './components/LibraryView.tsx';
+import { McpHubView } from './components/McpHubView.tsx';
+import { Sidebar, type SidebarTab } from './components/Sidebar.tsx';
+import { TerminalView } from './components/TerminalView.tsx';
+import {
+  deleteAccountAppFromFirestore,
+  deleteCloudMemoryFromFirestore,
+  getCurrentIdToken,
+  googleSignIn,
+  listAccountAppsFromFirestore,
+  listCloudMemoriesFromFirestore,
+  listMcpTokenMetasFromFirestore,
+  logout,
+  onAuthChanged,
+  revokeMcpTokenMetaInFirestore,
+  saveAccountAppToFirestore,
+  saveCloudMemoryToFirestore,
+  saveMcpTokenMetaToFirestore,
+  upsertUserProfile,
+} from './lib/firebase.ts';
+
+const SESSIONS_KEY = 'cortex_sessions_v1';
+const MEMORY_KEY = 'cortex_global_memory_v1';
+const PROMPTS_KEY = 'cortex_saved_prompts_v1';
+const USER_NAME_KEY = 'cortex_user_name_v1';
+const LOCAL_APPS_KEY = 'cortex_local_apps_v1';
+
+interface PendingApprovalItem {
+  approvalId: string;
+  messageId: string;
+  toolCall: ToolCallRecord;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<SidebarTab>('chat');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('cortex_theme') === 'dark';
+    } catch {
+      return false;
+    }
+  });
+  const [userName, setUserName] = useState<string>(() => {
+    try {
+      return localStorage.getItem(USER_NAME_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
+
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [presets, setPresets] = useState<PresetDefinition[]>([]);
+  const [sessions, setSessions] = useState<SessionState[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [globalMemory, setGlobalMemory] = useState<Record<string, MemoryEntry>>(() => {
+    try {
+      const raw = localStorage.getItem(MEMORY_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, MemoryEntry>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>(() => {
+    try {
+      const raw = localStorage.getItem(PROMPTS_KEY);
+      return raw ? (JSON.parse(raw) as SavedPrompt[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
+  const [accountApps, setAccountApps] = useState<AccountApp[]>(() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_APPS_KEY);
+      return raw ? (JSON.parse(raw) as AccountApp[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [mcpTokens, setMcpTokens] = useState<McpTokenMeta[]>([]);
+  const [newlyMintedToken, setNewlyMintedToken] = useState<string | null>(null);
+  const [terminalLogs, setTerminalLogs] = useState<Record<string, TerminalEntry[]>>({});
+
+  const [loading, setLoading] = useState(true);
+  const [isRunning, setIsRunning] = useState(false);
+  const [streamingContent, setStreamingContent] = useState('');
+  const [liveToolCalls, setLiveToolCalls] = useState<ToolCallRecord[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<PendingApprovalItem | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    try {
+      localStorage.setItem('cortex_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSidebarCollapsed(false);
+        setTimeout(() => searchInputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (sessions.length === 0) return;
+    try {
+      localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [sessions]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MEMORY_KEY, JSON.stringify(globalMemory));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [globalMemory]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROMPTS_KEY, JSON.stringify(savedPrompts));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [savedPrompts]);
+
+  useEffect(() => {
+    if (!authUser) {
+      try {
+        localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(accountApps));
+      } catch {
+        // Ignore quota errors
+      }
+    }
+  }, [accountApps, authUser]);
+
+  const refreshMcpServers = useCallback(async (sessionId?: string) => {
+    const token = await getCurrentIdToken();
+    const res = await fetch(
+      `/api/mcp/servers?sessionId=${encodeURIComponent(sessionId || 'ctx_default')}`,
+      {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as { servers?: McpServerDefinition[] };
+      setMcpServers(data.servers ?? []);
+    }
+  }, []);
+
+  const syncAccountData = useCallback(async (user: User) => {
+    try {
+      await upsertUserProfile(user);
+      const idToken = await user.getIdToken();
+
+      const [fsApps, fsTokens, fsMemories] = await Promise.all([
+        listAccountAppsFromFirestore(user.uid),
+        listMcpTokenMetasFromFirestore(user.uid),
+        listCloudMemoriesFromFirestore(user.uid),
+      ]);
+
+      // Sync apps bidirectionally between Firestore and server /api/account/apps
+      const syncRes = await fetch('/api/account/apps/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ apps: fsApps }),
+      });
+      if (syncRes.ok) {
+        const synced = (await syncRes.json()) as { apps: AccountApp[] };
+        setAccountApps(synced.apps);
+        // Save any server-only MCP-created apps back to Firestore
+        const fsIds = new Set(fsApps.map((a) => a.id));
+        for (const app of synced.apps) {
+          const existing = fsApps.find((f) => f.id === app.id);
+          if (!fsIds.has(app.id) || (existing && app.updatedAt > existing.updatedAt)) {
+            await saveAccountAppToFirestore(user.uid, app);
+          }
+        }
+      } else {
+        setAccountApps(fsApps);
+      }
+
+      setMcpTokens(fsTokens);
+
+      if (Object.keys(fsMemories).length > 0) {
+        setGlobalMemory((prev) => ({ ...prev, ...fsMemories }));
+        await fetch('/api/memory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            key: Object.keys(fsMemories)[0],
+            value: fsMemories[Object.keys(fsMemories)[0]].value,
+            globalMemorySnapshot: fsMemories,
+          }),
+        });
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Account sync failed');
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthChanged((user) => {
+      setAuthUser(user);
+      if (user) {
+        if (user.displayName && !userName) {
+          setUserName(user.displayName);
+        }
+        void syncAccountData(user);
+      } else {
+        setMcpTokens([]);
+      }
+      void refreshMcpServers(activeSessionId);
+    });
+    return unsub;
+  }, [activeSessionId, refreshMcpServers, syncAccountData, userName]);
+
+  useEffect(() => {
+    async function bootstrap() {
+      try {
+        const [presetRes, sessionRes] = await Promise.all([
+          fetch('/api/presets').then((r) => r.json() as Promise<{ presets: PresetDefinition[] }>),
+          fetch('/api/sessions').then(
+            (r) =>
+              r.json() as Promise<{
+                sessions: SessionState[];
+                globalMemory?: Record<string, MemoryEntry>;
+              }>,
+          ),
+        ]);
+
+        setPresets(presetRes.presets ?? []);
+
+        let loadedSessions = sessionRes.sessions ?? [];
+        try {
+          const cachedRaw = localStorage.getItem(SESSIONS_KEY);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw) as SessionState[];
+            if (
+              Array.isArray(cached) &&
+              cached.length > 0 &&
+              loadedSessions.length <= 1 &&
+              loadedSessions[0]?.messages.length === 0 &&
+              Object.keys(loadedSessions[0]?.files ?? {}).length === 0
+            ) {
+              loadedSessions = cached;
+            }
+          }
+        } catch {
+          // Ignore invalid cache
+        }
+
+        if (sessionRes.globalMemory && Object.keys(sessionRes.globalMemory).length > 0) {
+          setGlobalMemory((prev) => ({ ...prev, ...sessionRes.globalMemory }));
+        }
+
+        const hydrated = loadedSessions.map((s) => ({ ...s, checkpoints: s.checkpoints ?? [] }));
+        setSessions(hydrated);
+        if (hydrated.length > 0) {
+          setActiveSessionId(hydrated[0].id);
+          void refreshMcpServers(hydrated[0].id);
+        }
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Failed to initialize Cortex.');
+      } finally {
+        setLoading(false);
+      }
+    }
+    void bootstrap();
+  }, [refreshMcpServers]);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0],
+    [sessions, activeSessionId],
+  );
+
+  const replaceSession = useCallback((updated: SessionState) => {
+    setSessions((prev) => {
+      const idx = prev.findIndex((s) => s.id === updated.id);
+      if (idx === -1) return [updated, ...prev];
+      const next = [...prev];
+      next[idx] = updated;
+      return next;
+    });
+  }, []);
+
+  const mutateActiveSession = useCallback(
+    (updater: (session: SessionState) => SessionState) => {
+      if (!activeSession) return;
+      setSessions((prev) => prev.map((s) => (s.id === activeSession.id ? updater(s) : s)));
+    },
+    [activeSession],
+  );
+
+  const handleSignIn = async () => {
+    setAuthLoading(true);
+    setErrorMessage(null);
+    try {
+      await googleSignIn();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Google Sign-In failed');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await logout();
+    setNewlyMintedToken(null);
+    void refreshMcpServers(activeSession?.id);
+  };
+
+  const handleNewChat = async () => {
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        presetId: activeSession?.presetId ?? 'standard',
+        permissionPreset: activeSession?.permissionPreset ?? 'auto',
+      }),
+    });
+    const data = (await res.json()) as { session: SessionState };
+    setSessions((prev) => [data.session, ...prev]);
+    setActiveSessionId(data.session.id);
+    setActiveTab('chat');
+    setErrorMessage(null);
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== id);
+      if (id === activeSessionId && remaining.length > 0) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
+  };
+
+  const handleUpdatePreset = async (presetId: AgentPresetId) => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ presetId, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleUpdatePermission = async (permissionPreset: PermissionPreset) => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ permissionPreset, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleToggleTool = async (toolName: string) => {
+    if (!activeSession) return;
+    const exists = activeSession.disabledTools.includes(toolName);
+    const disabledTools = exists
+      ? activeSession.disabledTools.filter((t) => t !== toolName)
+      : [...activeSession.disabledTools, toolName];
+    const res = await fetch(`/api/sessions/${activeSession.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disabledTools, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleSaveFile = async (path: string, content: string) => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/files`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, content, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { files: SessionState['files'] };
+    mutateActiveSession((s) => ({ ...s, files: data.files }));
+  };
+
+  const handleDeleteFile = async (path: string) => {
+    if (!activeSession) return;
+    const res = await fetch(
+      `/api/sessions/${activeSession.id}/files?path=${encodeURIComponent(path)}`,
+      { method: 'DELETE' },
+    );
+    const data = (await res.json()) as { files: SessionState['files'] };
+    mutateActiveSession((s) => ({ ...s, files: data.files }));
+  };
+
+  const handleCreateCheckpoint = async (name: string, description = '') => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/checkpoints`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, description, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { checkpoints: SessionState['checkpoints'] };
+    mutateActiveSession((s) => ({ ...s, checkpoints: data.checkpoints ?? s.checkpoints }));
+  };
+
+  const handleRestoreCheckpoint = async (cpId: string) => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/checkpoints/${cpId}/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ snapshot: activeSession }),
+    });
+    const data = (await res.json()) as {
+      files: SessionState['files'];
+      checkpoints: SessionState['checkpoints'];
+    };
+    mutateActiveSession((s) => ({
+      ...s,
+      files: data.files ?? s.files,
+      checkpoints: data.checkpoints ?? s.checkpoints,
+    }));
+  };
+
+  const handleSaveMemory = async (key: string, value: string, scope: 'global' | 'session') => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key,
+        value,
+        scope,
+        snapshot: activeSession,
+        globalMemorySnapshot: globalMemory,
+      }),
+    });
+    const data = (await res.json()) as {
+      memory: SessionState['memory'];
+      globalMemory: Record<string, MemoryEntry>;
+    };
+    mutateActiveSession((s) => ({ ...s, memory: data.memory }));
+    setGlobalMemory(data.globalMemory);
+
+    if (scope === 'global' && authUser && data.globalMemory[key]) {
+      void saveCloudMemoryToFirestore(authUser.uid, data.globalMemory[key]);
+    }
+  };
+
+  const handleDeleteMemory = async (key: string, scope: 'global' | 'session') => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        key,
+        scope,
+        remove: true,
+        snapshot: activeSession,
+        globalMemorySnapshot: globalMemory,
+      }),
+    });
+    const data = (await res.json()) as {
+      memory: SessionState['memory'];
+      globalMemory: Record<string, MemoryEntry>;
+    };
+    mutateActiveSession((s) => ({ ...s, memory: data.memory }));
+    setGlobalMemory(data.globalMemory);
+
+    if (scope === 'global' && authUser) {
+      void deleteCloudMemoryFromFirestore(authUser.uid, key);
+    }
+  };
+
+  const handleMountCustomPlugin = async (plugin: CustomPluginSpec) => {
+    if (!activeSession) return;
+    const res = await fetch(`/api/sessions/${activeSession.id}/plugins`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleToggleCustomPlugin = async (pluginId: string, enabled: boolean) => {
+    if (!activeSession) return;
+    const res = await fetch(
+      `/api/sessions/${activeSession.id}/plugins/${encodeURIComponent(pluginId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled, snapshot: activeSession }),
+      },
+    );
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleRemoveCustomPlugin = async (pluginId: string) => {
+    if (!activeSession) return;
+    const res = await fetch(
+      `/api/sessions/${activeSession.id}/plugins/${encodeURIComponent(pluginId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remove: true, snapshot: activeSession }),
+      },
+    );
+    const data = (await res.json()) as { session: SessionState };
+    replaceSession(data.session);
+  };
+
+  const handleSavePrompt = (title: string, content: string) => {
+    setSavedPrompts((prev) => [
+      { id: `pmt_${Date.now()}`, title, content, createdAt: Date.now() },
+      ...prev,
+    ]);
+  };
+
+  const handleDeletePrompt = (id: string) => {
+    setSavedPrompts((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  const handleExecuteTerminalCommand = async (command: string): Promise<TerminalEntry> => {
+    if (!activeSession) {
+      throw new Error('No active session');
+    }
+    const res = await fetch(`/api/sessions/${activeSession.id}/terminal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command, snapshot: activeSession }),
+    });
+    const data = (await res.json()) as {
+      entry: TerminalEntry;
+      files: SessionState['files'];
+    };
+    setTerminalLogs((prev) => ({
+      ...prev,
+      [activeSession.id]: [...(prev[activeSession.id] ?? []), data.entry].slice(-100),
+    }));
+    if (data.files) {
+      mutateActiveSession((s) => ({ ...s, files: data.files }));
+    }
+    return data.entry;
+  };
+
+  const handleToggleMcpServer = async (serverId: string, connected: boolean) => {
+    if (!activeSession) return;
+    const idToken = await getCurrentIdToken();
+    const res = await fetch(`/api/mcp/servers/${encodeURIComponent(serverId)}/toggle`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify({ connected, snapshot: activeSession }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        connectedMcpServers: string[];
+        servers: McpServerDefinition[];
+      };
+      setMcpServers(data.servers);
+      mutateActiveSession((s) => ({ ...s, connectedMcpServers: data.connectedMcpServers }));
+    }
+  };
+
+  const handleInvokeMcpServerTool = async (
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => {
+    if (!activeSession) return null;
+    const idToken = await getCurrentIdToken();
+    const res = await fetch(`/api/mcp/servers/${encodeURIComponent(serverId)}/invoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify({
+        toolName,
+        args,
+        sessionId: activeSession.id,
+        snapshot: activeSession,
+      }),
+    });
+    const data = (await res.json()) as {
+      result: unknown;
+      files?: SessionState['files'];
+    };
+    if (data.files) {
+      mutateActiveSession((s) => ({ ...s, files: data.files ?? s.files }));
+    }
+    return data.result;
+  };
+
+  const handleCreateMcpToken = async (
+    label: string,
+    clientTarget: 'gemini' | 'gpt' | 'claude' | 'universal',
+  ) => {
+    if (!authUser) return;
+    const idToken = await authUser.getIdToken();
+    const res = await fetch('/api/account/mcp-tokens', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ label, clientTarget }),
+    });
+    if (!res.ok) {
+      const err = (await res.json()) as { error?: string };
+      throw new Error(err.error || 'Failed to create token');
+    }
+    const data = (await res.json()) as { token: string; meta: McpTokenMeta };
+    await saveMcpTokenMetaToFirestore(authUser.uid, data.meta);
+    setNewlyMintedToken(data.token);
+    setMcpTokens((prev) => [data.meta, ...prev]);
+  };
+
+  const handleRevokeMcpToken = async (tokenId: string) => {
+    if (!authUser) return;
+    const idToken = await authUser.getIdToken();
+    await fetch(`/api/account/mcp-tokens/${encodeURIComponent(tokenId)}/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    await revokeMcpTokenMetaInFirestore(authUser.uid, tokenId);
+    setMcpTokens((prev) => prev.map((t) => (t.id === tokenId ? { ...t, revoked: true } : t)));
+  };
+
+  const handleSaveWorkspaceAsApp = async (name: string, description: string) => {
+    if (!activeSession) return;
+    const id = `app_${Date.now().toString(36)}`;
+    const entryFile =
+      Object.keys(activeSession.files).find((p) => p === 'index.html' || p === 'src/App.tsx') ||
+      Object.keys(activeSession.files)[0] ||
+      'index.html';
+    const appRecord: AccountApp = {
+      id,
+      ownerId: authUser?.uid || 'local_workspace',
+      name,
+      description,
+      entryFile,
+      source: 'manual',
+      files: activeSession.files,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    setAccountApps((prev) => [appRecord, ...prev]);
+    if (authUser) {
+      await saveAccountAppToFirestore(authUser.uid, appRecord);
+      const idToken = await authUser.getIdToken();
+      await fetch('/api/account/apps/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ apps: [appRecord] }),
+      });
+    }
+  };
+
+  const handleOpenAppInWorkspace = async (app: AccountApp) => {
+    if (!activeSession) return;
+    for (const file of Object.values(app.files)) {
+      await handleSaveFile(file.path, file.content);
+    }
+    setActiveTab('files');
+  };
+
+  const handleDeleteApp = async (appId: string) => {
+    setAccountApps((prev) => prev.filter((a) => a.id !== appId));
+    if (authUser) {
+      const idToken = await authUser.getIdToken();
+      await Promise.all([
+        deleteAccountAppFromFirestore(authUser.uid, appId),
+        fetch(`/api/account/apps/${encodeURIComponent(appId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }),
+      ]);
+    }
+  };
+
+  const handleSendPrompt = async (
+    prompt: string,
+    options?: { deeperResearch?: boolean },
+  ) => {
+    if (!activeSession || isRunning) return;
+    setErrorMessage(null);
+    setIsRunning(true);
+    setStreamingContent('');
+    setLiveToolCalls([]);
+    setPendingApproval(null);
+
+    try {
+      const idToken = await getCurrentIdToken();
+      const response = await fetch(`/api/sessions/${activeSession.id}/run`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          prompt,
+          deeperResearch: Boolean(options?.deeperResearch),
+          snapshot: activeSession,
+          globalMemorySnapshot: globalMemory,
+        }),
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error(`Request failed with status ${response.status}`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const chunks = buffer.split('\n\n');
+        buffer = chunks.pop() ?? '';
+
+        for (const chunk of chunks) {
+          const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (!line) continue;
+
+          const event = JSON.parse(line.slice(6)) as StreamEvent;
+          switch (event.type) {
+            case 'turn/start':
+              mutateActiveSession((s) => ({
+                ...s,
+                title: s.title === 'New chat' ? event.userMessage.content.slice(0, 48) : s.title,
+                messages: [...s.messages, event.userMessage],
+              }));
+              break;
+            case 'context/assembled':
+              mutateActiveSession((s) => ({
+                ...s,
+                lastPromptAssembly: event.assembly,
+              }));
+              break;
+            case 'trajectory/event':
+              mutateActiveSession((s) => ({
+                ...s,
+                trajectory: [...s.trajectory, event.event].slice(-160),
+              }));
+              break;
+            case 'assistant/delta':
+              setStreamingContent(event.accumulated);
+              break;
+            case 'tool/call':
+              setStreamingContent('');
+              setLiveToolCalls((prev) => [...prev, event.toolCall]);
+              break;
+            case 'tool/approval-required':
+              setPendingApproval({
+                approvalId: event.approvalId,
+                messageId: event.messageId,
+                toolCall: event.toolCall,
+              });
+              setLiveToolCalls((prev) =>
+                prev.map((tc) => (tc.id === event.toolCall.id ? event.toolCall : tc)),
+              );
+              break;
+            case 'tool/result':
+              setPendingApproval((cur) => (cur?.toolCall.id === event.toolCall.id ? null : cur));
+              setLiveToolCalls((prev) =>
+                prev.map((tc) => (tc.id === event.toolCall.id ? event.toolCall : tc)),
+              );
+              break;
+            case 'workspace/update':
+              mutateActiveSession((s) => ({
+                ...s,
+                files: event.files,
+                checkpoints: event.checkpoints ?? s.checkpoints ?? [],
+              }));
+              break;
+            case 'account/app-saved':
+              setAccountApps((prev) => [
+                event.app,
+                ...prev.filter((a) => a.id !== event.app.id),
+              ]);
+              if (authUser) {
+                void saveAccountAppToFirestore(authUser.uid, {
+                  ...event.app,
+                  ownerId: authUser.uid,
+                });
+              }
+              break;
+            case 'todo/update':
+              mutateActiveSession((s) => ({ ...s, todos: event.todos }));
+              break;
+            case 'plan/update':
+              mutateActiveSession((s) => ({ ...s, plan: event.plan }));
+              break;
+            case 'memory/update':
+              mutateActiveSession((s) => ({ ...s, memory: event.memory }));
+              if (event.globalMemory) {
+                setGlobalMemory(event.globalMemory);
+              }
+              break;
+            case 'cordis/update':
+              mutateActiveSession((s) => ({
+                ...s,
+                plugins: event.plugins,
+                customPlugins: event.customPlugins,
+              }));
+              break;
+            case 'assistant/message':
+              setStreamingContent('');
+              setLiveToolCalls([]);
+              mutateActiveSession((s) => ({
+                ...s,
+                messages: [...s.messages, event.message],
+              }));
+              break;
+            case 'turn/end':
+              replaceSession(event.session);
+              break;
+            case 'error':
+              setErrorMessage(event.message);
+              break;
+          }
+        }
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Agent run failed');
+    } finally {
+      setIsRunning(false);
+      setStreamingContent('');
+      setPendingApproval(null);
+    }
+  };
+
+  const handleCancelRun = async () => {
+    if (!activeSession) return;
+    await fetch(`/api/sessions/${activeSession.id}/cancel`, { method: 'POST' });
+  };
+
+  const handleApproveTool = async (approvalId: string, approved: boolean) => {
+    if (!activeSession) return;
+    await fetch(`/api/sessions/${activeSession.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalId, approved }),
+    });
+  };
+
+  const handleClearChat = () => {
+    mutateActiveSession((s) => ({
+      ...s,
+      title: 'New chat',
+      messages: [],
+      todos: [],
+      plan: {
+        active: false,
+        title: '',
+        summary: '',
+        steps: [],
+        approved: false,
+        updatedAt: Date.now(),
+      },
+      trajectory: [],
+      lastPromptAssembly: null,
+    }));
+  };
+
+  if (loading || !activeSession) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[#F5F5F7] text-sm text-slate-500 dark:bg-[#0B0F17] dark:text-slate-400">
+        Loading Cortex workspace...
+      </div>
+    );
+  }
+
+  const connectedMcpCount = mcpServers.filter((s) => s.connected).length;
+
+  return (
+    <div className="flex h-full w-full bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-0 md:p-3 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
+      <div className="flex min-h-0 flex-1 overflow-hidden bg-white md:rounded-2xl md:border md:border-slate-200/80 md:shadow-[0_12px_40px_rgba(15,23,42,0.08)] dark:bg-[#0B0F17] dark:md:border-slate-800">
+        <Sidebar
+          sessions={sessions}
+          activeSessionId={activeSession.id}
+          activeTab={activeTab}
+          collapsed={sidebarCollapsed}
+          searchQuery={searchQuery}
+          userName={userName}
+          authUser={authUser}
+          darkMode={darkMode}
+          searchInputRef={searchInputRef}
+          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          onNewChat={() => void handleNewChat()}
+          onSelectSession={setActiveSessionId}
+          onDeleteSession={(id) => void handleDeleteSession(id)}
+          onSelectTab={setActiveTab}
+          onSearchChange={setSearchQuery}
+          onEditUserName={() => {
+            setNameDraft(userName);
+            setEditingName(true);
+          }}
+          onSignIn={() => void handleSignIn()}
+          onSignOut={() => void handleSignOut()}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Mobile bar */}
+          <div className="flex md:hidden items-center justify-between overflow-x-auto border-b border-slate-200 bg-[#F7F7F9] px-4 py-2.5 dark:border-slate-800 dark:bg-[#0F1420]">
+            <div className="flex items-center gap-1.5">
+              {(['chat', 'explore', 'terminal', 'mcp', 'library', 'files', 'history'] as SidebarTab[]).map(
+                (tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setActiveTab(tab)}
+                    className={`rounded-lg px-2 py-1 text-xs font-medium capitalize ${
+                      activeTab === tab
+                        ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-800 dark:text-white'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ),
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleNewChat()}
+              className="ml-2 shrink-0 rounded-lg bg-[#111827] px-2.5 py-1 text-xs font-medium text-white dark:bg-[#7C68EE]"
+            >
+              + New
+            </button>
+          </div>
+
+          {activeTab === 'chat' && (
+            <ChatWorkspace
+              session={activeSession}
+              presets={presets}
+              globalMemory={globalMemory}
+              savedPrompts={savedPrompts}
+              userName={authUser?.displayName || userName}
+              isRunning={isRunning}
+              streamingContent={streamingContent}
+              liveToolCalls={liveToolCalls}
+              pendingApproval={pendingApproval}
+              errorMessage={errorMessage}
+              connectedMcpCount={connectedMcpCount}
+              onUpdatePreset={handleUpdatePreset}
+              onUpdatePermission={handleUpdatePermission}
+              onToggleTool={handleToggleTool}
+              onSendPrompt={handleSendPrompt}
+              onCancelRun={handleCancelRun}
+              onApproveTool={handleApproveTool}
+              onSaveFile={handleSaveFile}
+              onSavePrompt={handleSavePrompt}
+              onNavigateTab={setActiveTab}
+              onClearChat={handleClearChat}
+            />
+          )}
+
+          {activeTab === 'explore' && (
+            <ExploreView
+              session={activeSession}
+              presets={presets}
+              onSelectPreset={handleUpdatePreset}
+              onMountCustomPlugin={handleMountCustomPlugin}
+              onToggleCustomPlugin={handleToggleCustomPlugin}
+              onRemoveCustomPlugin={handleRemoveCustomPlugin}
+              onToggleTool={handleToggleTool}
+            />
+          )}
+
+          {activeTab === 'terminal' && (
+            <TerminalView
+              session={activeSession}
+              entries={terminalLogs[activeSession.id] ?? []}
+              onExecuteCommand={handleExecuteTerminalCommand}
+              onClearTerminal={() =>
+                setTerminalLogs((prev) => ({ ...prev, [activeSession.id]: [] }))
+              }
+            />
+          )}
+
+          {activeTab === 'mcp' && (
+            <McpHubView
+              session={activeSession}
+              authUser={authUser}
+              authLoading={authLoading}
+              mcpServers={mcpServers}
+              accountApps={accountApps}
+              mcpTokens={mcpTokens}
+              newlyMintedToken={newlyMintedToken}
+              onSignIn={handleSignIn}
+              onSignOut={handleSignOut}
+              onToggleServer={handleToggleMcpServer}
+              onInvokeServerTool={handleInvokeMcpServerTool}
+              onCreateToken={handleCreateMcpToken}
+              onRevokeToken={handleRevokeMcpToken}
+              onSaveWorkspaceAsApp={handleSaveWorkspaceAsApp}
+              onOpenAppInWorkspace={handleOpenAppInWorkspace}
+              onDeleteApp={handleDeleteApp}
+            />
+          )}
+
+          {activeTab === 'library' && (
+            <LibraryView
+              session={activeSession}
+              globalMemory={globalMemory}
+              savedPrompts={savedPrompts}
+              onSaveMemory={handleSaveMemory}
+              onDeleteMemory={handleDeleteMemory}
+              onSavePrompt={handleSavePrompt}
+              onDeletePrompt={handleDeletePrompt}
+              onUsePrompt={(content) => {
+                setActiveTab('chat');
+                void handleSendPrompt(content);
+              }}
+            />
+          )}
+
+          {activeTab === 'files' && (
+            <FilesView
+              session={activeSession}
+              onSaveFile={handleSaveFile}
+              onDeleteFile={handleDeleteFile}
+              onCreateCheckpoint={handleCreateCheckpoint}
+              onRestoreCheckpoint={handleRestoreCheckpoint}
+            />
+          )}
+
+          {activeTab === 'history' && <HistoryView session={activeSession} />}
+        </div>
+      </div>
+
+      {/* Inline display name modal */}
+      {editingName && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = nameDraft.trim();
+              setUserName(clean);
+              try {
+                localStorage.setItem(USER_NAME_KEY, clean);
+              } catch {
+                // Ignore
+              }
+              if (clean) {
+                void handleSaveMemory('user.name', clean, 'global');
+              }
+              setEditingName(false);
+            }}
+            className="w-full max-w-sm space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                Workspace Profile
+              </h2>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Set a display name. When set, it is also saved into Global AI Memory so Cortex remembers you.
+              </p>
+            </div>
+            <input
+              type="text"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              placeholder="Your name (leave empty for generic greeting)"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingName(false)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-[#111827] px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
+              >
+                Save
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

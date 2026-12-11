@@ -1,0 +1,135 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: var(--font-sans);
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes cortexGlowShift {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes cortexShimmerSweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.cortex-glow-border {
+  position: relative;
+  border-radius: 1.05rem;
+  padding: 1.5px;
+  background: linear-gradient(115deg, rgba(167, 139, 250, 0.55), rgba(124, 104, 238, 0.85), rgba(56, 189, 248, 0.55), rgba(167, 139, 250, 0.55));
+  background-size: 260% 260%;
+  animation: cortexGlowShift 7s ease infinite;
+  box-shadow:
+    0 0 24px -6px rgba(124, 104, 238, 0.32),
+    0 4px 20px -4px rgba(15, 23, 42, 0.08);
+  transition: box-shadow 0.25s ease;
+}
+
+.cortex-glow-border:focus-within {
+  box-shadow:
+    0 0 32px -4px rgba(124, 104, 238, 0.48),
+    0 0 14px -2px rgba(56, 189, 248, 0.25);
+}
+
+.dark .cortex-glow-border {
+  background: linear-gradient(115deg, rgba(139, 92, 246, 0.5), rgba(124, 104, 238, 0.8), rgba(56, 189, 248, 0.5), rgba(139, 92, 246, 0.5));
+  background-size: 260% 260%;
+  box-shadow:
+    0 0 28px -6px rgba(124, 104, 238, 0.35),
+    0 6px 24px -4px rgba(0, 0, 0, 0.45);
+}
+
+.cortex-text-glow {
+  text-shadow: 0 0 22px rgba(124, 104, 238, 0.35);
+}
+
+.dark .cortex-text-glow {
+  text-shadow: 0 0 24px rgba(167, 139, 250, 0.45);
+}
+
+.cortex-shimmer-text {
+  background: linear-gradient(90deg, #6d5df6 0%, #a78bfa 35%, #38bdf8 50%, #a78bfa 65%, #6d5df6 100%);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: cortexShimmerSweep 2.4s linear infinite;
+}
+
+.cortex-shimmer-bar {
+  background: linear-gradient(90deg, rgba(124, 104, 238, 0.08) 0%, rgba(167, 139, 250, 0.22) 50%, rgba(124, 104, 238, 0.08) 100%);
+  background-size: 200% 100%;
+  animation: cortexShimmerSweep 2.1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cortex-glow-border,
+  .cortex-shimmer-text,
+  .cortex-shimmer-bar {
+    animation: none;
+  }
+}
+
+/* Subtle custom scrollbars for dense workbench panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}

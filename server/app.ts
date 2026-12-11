@@ -1,0 +1,595 @@
+import { randomUUID } from 'node:crypto';
+import express from 'express';
+import type { Request, Response } from 'express';
+import type {
+  AccountApp,
+  AgentPresetId,
+  CustomPluginSpec,
+  MemoryEntry,
+  PermissionPreset,
+  SessionState,
+  StreamEvent,
+  WorkspaceCheckpoint,
+  WorkspaceFile,
+} from '../shared/types.ts';
+import { abortSessionRun, resolveApproval, runAgentTurn } from './harness/agent-loop.ts';
+import { executeMcpServerTool, resolveMcpServers } from './harness/mcp-hub.ts';
+import { composeHarnessContext, detectLanguage, verifyAllHarnessTools } from './harness/plugins.ts';
+import { PRESETS } from './harness/presets.ts';
+import { bundleWorkspacePreview } from './harness/preview-bundler.ts';
+import {
+  createSessionRecord,
+  deleteGlobalMemoryEntry,
+  deleteSession,
+  getGlobalMemory,
+  getSession,
+  hydrateGlobalMemory,
+  listSessions,
+  setGlobalMemoryEntry,
+  upsertSession,
+} from './harness/session-store.ts';
+import { runTerminalCommand } from './harness/terminal.ts';
+import {
+  deleteAccountAppForUser,
+  extractBearerToken,
+  handleBackendMcpInfo,
+  handleBackendMcpJsonRpc,
+  listAccountAppsForUser,
+  mintMcpBearerToken,
+  revokeMcpTokenId,
+  syncAccountAppsFromClient,
+  verifyFirebaseIdToken,
+  type VerifiedAccountUser,
+} from './mcp/backend-mcp.ts';
+
+function ensureHydratedSession(
+  id: string,
+  snapshot?: SessionState,
+  globalMemorySnapshot?: Record<string, MemoryEntry>,
+): SessionState {
+  hydrateGlobalMemory(globalMemorySnapshot);
+  const existing = getSession(id);
+  if (existing) {
+    existing.checkpoints = existing.checkpoints ?? [];
+    if (snapshot) {
+      existing.presetId = snapshot.presetId ?? existing.presetId;
+      existing.permissionPreset = snapshot.permissionPreset ?? existing.permissionPreset;
+      existing.disabledTools = snapshot.disabledTools ?? existing.disabledTools;
+      existing.connectedMcpServers = snapshot.connectedMcpServers ?? existing.connectedMcpServers;
+      if (Array.isArray(snapshot.checkpoints) && existing.checkpoints.length === 0) {
+        existing.checkpoints = snapshot.checkpoints;
+      }
+    }
+    return existing;
+  }
+  if (snapshot && snapshot.id === id) {
+    return upsertSession({ ...snapshot, checkpoints: snapshot.checkpoints ?? [] });
+  }
+  return createSessionRecord({ id });
+}
+
+function refreshSessionPlugins(session: SessionState): SessionState {
+  const { ctx } = composeHarnessContext(session, {
+    onWorkspaceChange: () => {},
+    onTodosChange: () => {},
+    onPlanChange: () => {},
+    onMemoryChange: () => {},
+    onCordisChange: () => {},
+  });
+  session.plugins = ctx.inspect();
+  ctx.dispose();
+  return upsertSession(session);
+}
+
+async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccountUser | null> {
+  const bearer = extractBearerToken(req);
+  if (!bearer || bearer.startsWith('ctx_mcp_')) return null;
+  return verifyFirebaseIdToken(bearer);
+}
+
+export function createApiApp(): express.Express {
+  const app = express();
+  app.use(express.json({ limit: '6mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      runtime: 'cortex-harness-web',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      vercel: Boolean(process.env.VERCEL),
+    });
+  });
+
+  // Backend MCP Endpoint (Streamable HTTP JSON-RPC 2.0)
+  app.get('/api/mcp', handleBackendMcpInfo);
+  app.post('/api/mcp', (req: Request, res: Response) => {
+    void handleBackendMcpJsonRpc(req, res);
+  });
+
+  // MCP Hub Server Catalog (16 integrated MCP servers)
+  app.get('/api/mcp/servers', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    const sessionId = String(req.query.sessionId ?? 'ctx_default');
+    const session = getSession(sessionId) ?? createSessionRecord({ id: sessionId });
+    const servers = resolveMcpServers(session, Boolean(user));
+    res.json({
+      signedIn: Boolean(user),
+      user: user ? { uid: user.uid, email: user.email, displayName: user.displayName } : null,
+      servers,
+    });
+  });
+
+  app.post('/api/mcp/servers/:serverId/toggle', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    const body = (req.body ?? {}) as { connected?: boolean; snapshot?: SessionState };
+    const sessionId = body.snapshot?.id ?? 'ctx_default';
+    const session = ensureHydratedSession(sessionId, body.snapshot);
+    const current = resolveMcpServers(session, Boolean(user));
+    const currentSet = new Set(
+      current.filter((s) => s.connected).map((s) => s.id),
+    );
+    const targetId = req.params.serverId;
+    if (body.connected) currentSet.add(targetId);
+    else currentSet.delete(targetId);
+    session.connectedMcpServers = [...currentSet];
+    upsertSession(session);
+    res.json({
+      connectedMcpServers: session.connectedMcpServers,
+      servers: resolveMcpServers(session, Boolean(user)),
+    });
+  });
+
+  app.post('/api/mcp/servers/:serverId/invoke', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    const body = (req.body ?? {}) as {
+      toolName?: string;
+      args?: Record<string, unknown>;
+      sessionId?: string;
+      snapshot?: SessionState;
+    };
+    const session = ensureHydratedSession(body.sessionId ?? body.snapshot?.id ?? 'ctx_default', body.snapshot);
+    const resultRaw = await executeMcpServerTool(
+      req.params.serverId,
+      String(body.toolName ?? ''),
+      body.args ?? {},
+      {
+        session,
+        accountUser: user,
+        callbacks: {
+          onWorkspaceChange: () => {},
+          onTodosChange: () => {},
+          onPlanChange: () => {},
+          onMemoryChange: () => {},
+          onCordisChange: () => {},
+        },
+      },
+    );
+    upsertSession(session);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(resultRaw);
+    } catch {
+      parsed = { raw: resultRaw };
+    }
+    res.json({ result: parsed, files: session.files });
+  });
+
+  // Account-bound MCP Auth Tokens & Saved Apps
+  app.post('/api/account/mcp-tokens', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in with Google to mint account-bound MCP tokens.' });
+      return;
+    }
+    const body = (req.body ?? {}) as {
+      label?: string;
+      clientTarget?: 'gemini' | 'gpt' | 'claude' | 'universal';
+    };
+    const target =
+      body.clientTarget === 'gemini' ||
+      body.clientTarget === 'gpt' ||
+      body.clientTarget === 'claude'
+        ? body.clientTarget
+        : 'universal';
+    const { token, meta } = mintMcpBearerToken(
+      user,
+      String(body.label ?? `${target.toUpperCase()} MCP Token`),
+      target,
+    );
+    res.status(201).json({ token, meta });
+  });
+
+  app.post('/api/account/mcp-tokens/:id/revoke', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    revokeMcpTokenId(req.params.id);
+    res.json({ ok: true, id: req.params.id });
+  });
+
+  app.get('/api/account/apps', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    res.json({ apps: listAccountAppsForUser(user.uid) });
+  });
+
+  app.post('/api/account/apps/sync', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { apps?: AccountApp[] };
+    const merged = syncAccountAppsFromClient(user.uid, Array.isArray(body.apps) ? body.apps : []);
+    res.json({ apps: merged });
+  });
+
+  app.delete('/api/account/apps/:appId', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const ok = deleteAccountAppForUser(user.uid, req.params.appId);
+    res.json({ ok });
+  });
+
+  app.get('/api/presets', (_req: Request, res: Response) => {
+    res.json({ presets: Object.values(PRESETS) });
+  });
+
+  app.get('/api/tools', (req: Request, res: Response) => {
+    const presetParam = String(req.query.presetId ?? 'cordis') as AgentPresetId;
+    const presetId = PRESETS[presetParam] ? presetParam : 'cordis';
+    const temp = createSessionRecord({ id: '__catalog', presetId });
+    const { ctx, tools } = composeHarnessContext(temp, {
+      onWorkspaceChange: () => {},
+      onTodosChange: () => {},
+      onPlanChange: () => {},
+      onMemoryChange: () => {},
+      onCordisChange: () => {},
+    });
+    const catalog = tools.list().map((t) => ({
+      name: t.name,
+      category: t.category,
+      isWrite: t.isWrite,
+      description: t.description,
+    }));
+    ctx.dispose();
+    res.json({ presetId, tools: catalog });
+  });
+
+  app.post('/api/tools/verify', async (_req: Request, res: Response) => {
+    const results = await verifyAllHarnessTools();
+    res.json({
+      ok: results.every((r) => r.status === 'passed'),
+      total: results.length,
+      passed: results.filter((r) => r.status === 'passed').length,
+      results,
+    });
+  });
+
+  app.get('/api/memory', (_req: Request, res: Response) => {
+    res.json({ memory: getGlobalMemory() });
+  });
+
+  app.post('/api/memory', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      key?: string;
+      value?: string;
+      pinned?: boolean;
+      remove?: boolean;
+      globalMemorySnapshot?: Record<string, MemoryEntry>;
+    };
+    hydrateGlobalMemory(body.globalMemorySnapshot);
+    const key = String(body.key ?? '').trim();
+    if (!key) {
+      res.status(400).json({ error: 'Memory key is required' });
+      return;
+    }
+    const memory = body.remove
+      ? deleteGlobalMemoryEntry(key)
+      : setGlobalMemoryEntry(key, String(body.value ?? ''), body.pinned !== false);
+    res.json({ memory });
+  });
+
+  app.get('/api/sessions', (_req: Request, res: Response) => {
+    const all = listSessions().map((s) => refreshSessionPlugins(s));
+    res.json({ sessions: all, globalMemory: getGlobalMemory() });
+  });
+
+  app.post('/api/sessions', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      title?: string;
+      presetId?: AgentPresetId;
+      permissionPreset?: PermissionPreset;
+    };
+    const created = createSessionRecord({
+      title: body.title,
+      presetId: body.presetId && PRESETS[body.presetId] ? body.presetId : 'standard',
+      permissionPreset: body.permissionPreset ?? 'auto',
+    });
+    refreshSessionPlugins(created);
+    res.status(201).json({ session: created });
+  });
+
+  app.get('/api/sessions/:id', (req: Request, res: Response) => {
+    const session = getSession(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    refreshSessionPlugins(session);
+    res.json({ session });
+  });
+
+  app.patch('/api/sessions/:id', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      title?: string;
+      presetId?: AgentPresetId;
+      permissionPreset?: PermissionPreset;
+      disabledTools?: string[];
+      snapshot?: SessionState;
+    };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    if (body.title !== undefined) session.title = body.title;
+    if (body.presetId && PRESETS[body.presetId]) session.presetId = body.presetId;
+    if (body.permissionPreset) session.permissionPreset = body.permissionPreset;
+    if (Array.isArray(body.disabledTools)) session.disabledTools = body.disabledTools;
+    refreshSessionPlugins(session);
+    res.json({ session });
+  });
+
+  app.delete('/api/sessions/:id', (req: Request, res: Response) => {
+    const ok = deleteSession(req.params.id);
+    res.json({ ok });
+  });
+
+  app.put('/api/sessions/:id/files', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      path?: string;
+      content?: string;
+      snapshot?: SessionState;
+    };
+    const path = String(body.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!path) {
+      res.status(400).json({ error: 'File path is required' });
+      return;
+    }
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    session.files[path] = {
+      path,
+      content: String(body.content ?? ''),
+      language: detectLanguage(path),
+      updatedAt: Date.now(),
+    };
+    upsertSession(session);
+    res.json({ files: session.files });
+  });
+
+  app.delete('/api/sessions/:id/files', (req: Request, res: Response) => {
+    const path = String(req.query.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    const session = getSession(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    delete session.files[path];
+    upsertSession(session);
+    res.json({ files: session.files });
+  });
+
+  app.post('/api/sessions/:id/terminal', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { command?: string; snapshot?: SessionState };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const entry = await runTerminalCommand(session, String(body.command ?? ''));
+    upsertSession(session);
+    res.json({ entry, files: session.files });
+  });
+
+  app.post('/api/sessions/:id/plugins', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      plugin?: CustomPluginSpec;
+      snapshot?: SessionState;
+    };
+    if (!body.plugin?.toolName || !body.plugin?.handlerCode) {
+      res.status(400).json({ error: 'Invalid plugin specification' });
+      return;
+    }
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const cleanTool = body.plugin.toolName.replace(/[^a-z0-9_]/gi, '_').toLowerCase();
+    const spec: CustomPluginSpec = {
+      ...body.plugin,
+      id: body.plugin.id || `custom/${cleanTool}`,
+      toolName: cleanTool,
+      enabled: body.plugin.enabled ?? true,
+      createdAt: body.plugin.createdAt || Date.now(),
+    };
+    const idx = session.customPlugins.findIndex((p) => p.id === spec.id);
+    if (idx >= 0) session.customPlugins[idx] = spec;
+    else session.customPlugins.push(spec);
+    refreshSessionPlugins(session);
+    res.json({ session });
+  });
+
+  app.patch('/api/sessions/:id/plugins/:pluginId', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { enabled?: boolean; remove?: boolean; snapshot?: SessionState };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const pluginId = decodeURIComponent(req.params.pluginId);
+    if (body.remove) {
+      session.customPlugins = session.customPlugins.filter((p) => p.id !== pluginId);
+    } else if (typeof body.enabled === 'boolean') {
+      session.customPlugins = session.customPlugins.map((p) =>
+        p.id === pluginId ? { ...p, enabled: body.enabled as boolean } : p,
+      );
+    }
+    refreshSessionPlugins(session);
+    res.json({ session });
+  });
+
+  app.post('/api/sessions/:id/memory', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      key?: string;
+      value?: string;
+      scope?: 'global' | 'session';
+      pinned?: boolean;
+      remove?: boolean;
+      snapshot?: SessionState;
+      globalMemorySnapshot?: Record<string, MemoryEntry>;
+    };
+    const session = ensureHydratedSession(req.params.id, body.snapshot, body.globalMemorySnapshot);
+    const key = String(body.key ?? '').trim();
+    if (!key) {
+      res.status(400).json({ error: 'Memory key is required' });
+      return;
+    }
+    const scope = body.scope === 'global' ? 'global' : 'session';
+    if (scope === 'global') {
+      if (body.remove) deleteGlobalMemoryEntry(key);
+      else setGlobalMemoryEntry(key, String(body.value ?? ''), body.pinned !== false);
+    } else {
+      if (body.remove) {
+        delete session.memory[key];
+      } else {
+        session.memory[key] = {
+          key,
+          value: String(body.value ?? ''),
+          scope: 'session',
+          pinned: body.pinned !== false,
+          updatedAt: Date.now(),
+        };
+      }
+      upsertSession(session);
+    }
+    res.json({ memory: session.memory, globalMemory: getGlobalMemory() });
+  });
+
+  app.post('/api/sessions/:id/checkpoints', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { name?: string; description?: string; snapshot?: SessionState };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const clonedFiles: Record<string, WorkspaceFile> = {};
+    for (const [k, v] of Object.entries(session.files)) {
+      clonedFiles[k] = { ...v };
+    }
+    const checkpoint: WorkspaceCheckpoint = {
+      id: `cp_${randomUUID().slice(0, 8)}`,
+      name: String(body.name ?? `Snapshot ${(session.checkpoints?.length ?? 0) + 1}`).trim(),
+      description: String(body.description ?? '').trim(),
+      fileCount: Object.keys(clonedFiles).length,
+      files: clonedFiles,
+      createdAt: Date.now(),
+    };
+    session.checkpoints = [checkpoint, ...(session.checkpoints ?? [])].slice(0, 20);
+    upsertSession(session);
+    res.json({ checkpoints: session.checkpoints, checkpoint });
+  });
+
+  app.post('/api/sessions/:id/checkpoints/:cpId/restore', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { snapshot?: SessionState };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const cp = (session.checkpoints ?? []).find((c) => c.id === req.params.cpId);
+    if (!cp) {
+      res.status(404).json({ error: 'Checkpoint not found' });
+      return;
+    }
+    const restored: Record<string, WorkspaceFile> = {};
+    for (const [k, v] of Object.entries(cp.files)) {
+      restored[k] = { ...v };
+    }
+    session.files = restored;
+    upsertSession(session);
+    res.json({ files: session.files, checkpoints: session.checkpoints });
+  });
+
+  app.post('/api/sessions/:id/bundle-check', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { snapshot?: SessionState };
+    const session = ensureHydratedSession(req.params.id, body.snapshot);
+    const { ctx, tools } = composeHarnessContext(session, {
+      onWorkspaceChange: () => {},
+      onTodosChange: () => {},
+      onPlanChange: () => {},
+      onMemoryChange: () => {},
+      onCordisChange: () => {},
+    });
+    const checker = tools.get('bundle_check');
+    if (!checker) {
+      ctx.dispose();
+      res.json({ checked: 0, allValid: true, diagnostics: [] });
+      return;
+    }
+    const raw = await checker.execute({});
+    ctx.dispose();
+    res.json(JSON.parse(raw));
+  });
+
+  app.post('/api/sessions/:id/preview', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { files?: SessionState['files'] };
+    const session = getSession(req.params.id);
+    const files = body.files ?? session?.files ?? {};
+    const html = await bundleWorkspacePreview(files);
+    res.json({ html });
+  });
+
+  app.post('/api/sessions/:id/run', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      prompt?: string;
+      deeperResearch?: boolean;
+      snapshot?: SessionState;
+      globalMemorySnapshot?: Record<string, MemoryEntry>;
+    };
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) {
+      res.status(400).json({ error: 'Prompt is required' });
+      return;
+    }
+
+    const accountUser = await resolveOptionalAccountUser(req);
+    const session = ensureHydratedSession(req.params.id, body.snapshot, body.globalMemorySnapshot);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: StreamEvent) => {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+
+    try {
+      await runAgentTurn(session, prompt, sendEvent, {
+        deeperResearch: Boolean(body.deeperResearch),
+        accountUser,
+      });
+      upsertSession(session);
+    } catch (err) {
+      sendEvent({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Run failed',
+      });
+    } finally {
+      res.end();
+    }
+  });
+
+  app.post('/api/sessions/:id/approve', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { approvalId?: string; approved?: boolean };
+    if (!body.approvalId) {
+      res.status(400).json({ error: 'approvalId is required' });
+      return;
+    }
+    const ok = resolveApproval(body.approvalId, Boolean(body.approved));
+    res.json({ ok });
+  });
+
+  app.post('/api/sessions/:id/cancel', (req: Request, res: Response) => {
+    const ok = abortSessionRun(req.params.id);
+    res.json({ ok });
+  });
+
+  return app;
+}
