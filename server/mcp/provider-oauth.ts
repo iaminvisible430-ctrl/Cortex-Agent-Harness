@@ -46,6 +46,7 @@ interface StoredProviderToken {
   accessToken: string;
   refreshToken?: string;
   expiresAt?: number;
+  teamId?: string;
   account: ProviderAccountInfo;
 }
 
@@ -588,6 +589,7 @@ export function createProviderAuthorizationUrl(
     state,
     code_challenge: codeChallenge,
     code_challenge_method: 'S256',
+    ...(provider === 'vercel' ? { prompt: 'consent' } : {}),
   });
 
   return {
@@ -792,6 +794,7 @@ export async function handleProviderOAuthCallback(
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
+      team_id?: string | null;
       error?: string;
       error_description?: string;
     } = {};
@@ -804,6 +807,9 @@ export async function handleProviderOAuthCallback(
     if (!tokenResp.ok || !tokenData.access_token) {
       throw new Error(tokenData.error_description || tokenData.error || `Token exchange failed (${tokenResp.status})`);
     }
+
+    let discoveredTeamId: string | undefined =
+      typeof tokenData.team_id === 'string' && tokenData.team_id ? tokenData.team_id : undefined;
 
     let account: ProviderAccountInfo;
     if (provider === 'github') {
@@ -850,6 +856,7 @@ export async function handleProviderOAuthCallback(
           name?: string;
           email?: string;
           avatar?: string;
+          defaultTeamId?: string | null;
         };
         id?: string;
         uid?: string;
@@ -857,10 +864,14 @@ export async function handleProviderOAuthCallback(
         name?: string;
         email?: string;
         avatar?: string;
+        defaultTeamId?: string | null;
       };
       const vUser = vJson.user ?? (vJson.username || vJson.email || vJson.id ? vJson : undefined);
 
       if (userRes.ok && (vUser?.username || vUser?.email || vUser?.id || vUser?.uid)) {
+        if (!discoveredTeamId && typeof vUser.defaultTeamId === 'string' && vUser.defaultTeamId) {
+          discoveredTeamId = vUser.defaultTeamId;
+        }
         const uname = vUser.username || vUser.email || String(vUser.id || vUser.uid);
         account = {
           id: String(vUser.id || vUser.uid || uname),
@@ -910,6 +921,7 @@ export async function handleProviderOAuthCallback(
       ...(typeof tokenData.expires_in === 'number'
         ? { expiresAt: Date.now() + tokenData.expires_in * 1000 }
         : {}),
+      ...(discoveredTeamId ? { teamId: discoveredTeamId } : {}),
       account,
     };
 
@@ -1003,6 +1015,56 @@ export async function disconnectProviderAsync(
   }
 }
 
+interface VercelTeamSummary {
+  id: string;
+  slug?: string;
+}
+
+async function fetchVercelUserTeamsAndDefault(
+  vercelAccessToken: string,
+): Promise<{ defaultTeamId?: string; teams: VercelTeamSummary[] }> {
+  const headers = {
+    Authorization: `Bearer ${vercelAccessToken}`,
+    Accept: 'application/json',
+  };
+
+  let defaultTeamId: string | undefined;
+  let teams: VercelTeamSummary[] = [];
+
+  try {
+    const [uRes, tRes] = await Promise.all([
+      fetch('https://api.vercel.com/v2/user', { headers }),
+      fetch('https://api.vercel.com/v2/teams?limit=20', { headers }),
+    ]);
+
+    if (uRes.ok) {
+      const uJson = (await uRes.json().catch(() => ({}))) as {
+        user?: { defaultTeamId?: string | null };
+        defaultTeamId?: string | null;
+      };
+      const rawDefault = uJson.user?.defaultTeamId ?? uJson.defaultTeamId;
+      if (typeof rawDefault === 'string' && rawDefault) {
+        defaultTeamId = rawDefault;
+      }
+    }
+
+    if (tRes.ok) {
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        teams?: Array<{ id?: string; slug?: string }>;
+      };
+      if (Array.isArray(tJson.teams)) {
+        teams = tJson.teams
+          .filter((t): t is { id: string; slug?: string } => typeof t.id === 'string' && t.id.length > 0)
+          .map((t) => ({ id: t.id, slug: t.slug }));
+      }
+    }
+  } catch {
+    // Non-fatal; deployment call will proceed and retry if scope is returned
+  }
+
+  return { defaultTeamId, teams };
+}
+
 export async function deployAppToVercelReal(
   vercelAccessToken: string,
   appRecord: AccountApp,
@@ -1037,33 +1099,66 @@ export async function deployAppToVercelReal(
     };
   }
 
-  const res = await fetch('https://api.vercel.com/v13/deployments', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${vercelAccessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+  const { defaultTeamId, teams } = await fetchVercelUserTeamsAndDefault(vercelAccessToken);
+  const initialTeamId = defaultTeamId || teams[0]?.id;
 
-  const data = (await res.json()) as {
-    id?: string;
-    url?: string;
-    inspectorUrl?: string;
-    name?: string;
-    error?: { message?: string; code?: string };
+  const postDeployment = async (query: { teamId?: string; slug?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (query.teamId) qs.set('teamId', query.teamId);
+    if (query.slug) qs.set('slug', query.slug);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const r = await fetch(`https://api.vercel.com/v13/deployments${suffix}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vercelAccessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const d = (await r.json().catch(() => ({}))) as {
+      id?: string;
+      url?: string;
+      inspectorUrl?: string;
+      name?: string;
+      error?: { message?: string; code?: string };
+    };
+    return { res: r, data: d };
   };
 
-  if (!res.ok || !data.url) {
-    throw new Error(data.error?.message || `Vercel API deployment failed (${res.status})`);
+  let attempt = await postDeployment(initialTeamId ? { teamId: initialTeamId } : {});
+
+  // If Vercel responds with a scope error naming a team slug, resolve that teamId or retry with slug
+  const errMsg = attempt.data.error?.message || '';
+  const scopeMatch = errMsg.match(/under scope "([^"]+)"/i);
+  if (!attempt.res.ok && scopeMatch?.[1]) {
+    const neededSlug = scopeMatch[1];
+    const matchedTeam = teams.find((t) => t.slug === neededSlug);
+    if (matchedTeam && matchedTeam.id !== initialTeamId) {
+      attempt = await postDeployment({ teamId: matchedTeam.id });
+    } else {
+      // Fallback: retry without teamId or with explicit slug in case initialTeamId differed
+      attempt = await postDeployment(initialTeamId ? { slug: neededSlug } : {});
+    }
   }
 
-  const deploymentUrl = data.url.startsWith('http') ? data.url : `https://${data.url}`;
+  if (!attempt.res.ok || !attempt.data.url) {
+    const rawMessage = attempt.data.error?.message || `Vercel API deployment failed (${attempt.res.status})`;
+    if (/not authorized|scope|forbidden/i.test(rawMessage) || attempt.res.status === 403) {
+      throw new Error(
+        `${rawMessage} — In your Vercel App settings (Permissions), enable Deployments (Read & Write), Projects (Read & Write), Teams (Read), and User (Read), set access to "Anyone with a Vercel account", then click Switch / Reconnect on Vercel in Cortex.`,
+      );
+    }
+    throw new Error(rawMessage);
+  }
+
+  const deploymentUrl = attempt.data.url.startsWith('http')
+    ? attempt.data.url
+    : `https://${attempt.data.url}`;
   return {
     deploymentUrl,
-    inspectUrl: data.inspectorUrl || `https://vercel.com/dashboard`,
-    deploymentId: data.id || '',
-    projectName: data.name || projectSlug,
+    inspectUrl: attempt.data.inspectorUrl || `https://vercel.com/dashboard`,
+    deploymentId: attempt.data.id || '',
+    projectName: attempt.data.name || projectSlug,
   };
 }
 
