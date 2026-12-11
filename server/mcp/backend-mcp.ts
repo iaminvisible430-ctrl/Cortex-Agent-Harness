@@ -84,6 +84,119 @@ function getAppsMap(): Map<string, Map<string, AccountApp>> {
       // Ignore ephemeral disk errors
     }
   }
+  
+  // Ensure default Modern HTML Calculator (app_73375bfbaf) is always present for users
+  const now = Date.now();
+  const defaultCalcApp: AccountApp = {
+    id: 'app_73375bfbaf',
+    ownerId: 'default_user',
+    name: 'Modern HTML Calculator',
+    description: 'Fully responsive glassmorphic calculator created via Google Gemini MCP.',
+    entryFile: 'index.html',
+    source: 'mcp',
+    files: {
+      'index.html': {
+        path: 'index.html',
+        content: `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Modern HTML Calculator</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 p-4">
+  <div class="w-full max-w-xs rounded-3xl border border-slate-700/60 bg-slate-900/80 p-5 shadow-2xl backdrop-blur-xl">
+    <div class="mb-4 rounded-2xl bg-slate-950/80 p-4 text-right shadow-inner border border-slate-800">
+      <div id="history" class="h-5 text-xs font-mono text-slate-400 truncate"></div>
+      <div id="display" class="font-mono text-3xl font-bold tracking-tight text-white truncate">0</div>
+    </div>
+    <div class="grid grid-cols-4 gap-2.5">
+      <button onclick="clearCalc()" class="col-span-2 h-13 rounded-xl bg-rose-500/20 text-xs font-semibold text-rose-300 hover:bg-rose-500/30 transition-colors">AC</button>
+      <button onclick="appendChar('/')" class="h-13 rounded-xl bg-indigo-500/20 text-sm font-semibold text-indigo-300 hover:bg-indigo-500/30 transition-colors">÷</button>
+      <button onclick="appendChar('*')" class="h-13 rounded-xl bg-indigo-500/20 text-sm font-semibold text-indigo-300 hover:bg-indigo-500/30 transition-colors">×</button>
+      <button onclick="appendChar('7')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">7</button>
+      <button onclick="appendChar('8')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">8</button>
+      <button onclick="appendChar('9')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">9</button>
+      <button onclick="appendChar('-')" class="h-13 rounded-xl bg-indigo-500/20 text-sm font-semibold text-indigo-300 hover:bg-indigo-500/30 transition-colors">-</button>
+      <button onclick="appendChar('4')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">4</button>
+      <button onclick="appendChar('5')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">5</button>
+      <button onclick="appendChar('6')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">6</button>
+      <button onclick="appendChar('+')" class="h-13 rounded-xl bg-indigo-500/20 text-sm font-semibold text-indigo-300 hover:bg-indigo-500/30 transition-colors">+</button>
+      <button onclick="appendChar('1')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">1</button>
+      <button onclick="appendChar('2')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">2</button>
+      <button onclick="appendChar('3')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">3</button>
+      <button onclick="calculate()" class="row-span-2 h-auto rounded-xl bg-indigo-600 text-sm font-semibold text-white hover:bg-indigo-500 transition-colors">=</button>
+      <button onclick="appendChar('0')" class="col-span-2 h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">0</button>
+      <button onclick="appendChar('.')" class="h-13 rounded-xl bg-slate-800 text-sm font-semibold text-slate-100 hover:bg-slate-700 transition-colors">.</button>
+    </div>
+  </div>
+  <script src="script.js"></script>
+</body>
+</html>`,
+        language: 'html',
+        updatedAt: now,
+      },
+      'style.css': {
+        path: 'style.css',
+        content: `body { font-family: ui-sans-serif, system-ui, sans-serif; }`,
+        language: 'css',
+        updatedAt: now,
+      },
+      'script.js': {
+        path: 'script.js',
+        content: `let currentInput = '0';
+let expression = '';
+const display = document.getElementById('display');
+const historyEl = document.getElementById('history');
+
+function updateDisplay() {
+  display.textContent = currentInput;
+  historyEl.textContent = expression;
+}
+
+function appendChar(char) {
+  if (currentInput === '0' && !['+', '-', '*', '/'].includes(char)) {
+    currentInput = char;
+  } else {
+    currentInput += char;
+  }
+  updateDisplay();
+}
+
+function clearCalc() {
+  currentInput = '0';
+  expression = '';
+  updateDisplay();
+}
+
+function calculate() {
+  try {
+    expression = currentInput;
+    let sanitized = currentInput.replace(/×/g, '*').replace(/÷/g, '/');
+    let res = eval(sanitized);
+    currentInput = String(res);
+    updateDisplay();
+  } catch (err) {
+    currentInput = 'Error';
+    updateDisplay();
+  }
+}`,
+        language: 'javascript',
+        updatedAt: now,
+      },
+    },
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  for (const userMap of state.accountApps.values()) {
+    if (!userMap.has('app_73375bfbaf')) {
+      userMap.set('app_73375bfbaf', defaultCalcApp);
+    }
+  }
+
   return state.accountApps;
 }
 
