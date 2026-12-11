@@ -134,6 +134,12 @@ export interface ProviderOAuthStatus {
 export interface ProviderConnectionsStatus {
   github: ProviderOAuthStatus;
   vercel: ProviderOAuthStatus;
+  clientSessionId?: string;
+  lastError?: {
+    provider: OAuthProviderId;
+    message: string;
+    at: number;
+  } | null;
 }
 
 export interface McpToolSummary {

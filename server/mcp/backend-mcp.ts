@@ -20,7 +20,7 @@ import {
 import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAccessToken } from './oauth.ts';
 import {
   deployAppToVercelReal,
-  getConnectedProviderToken,
+  getConnectedProviderTokenAsync,
   pushAppToGithubReal,
 } from './provider-oauth.ts';
 
@@ -1054,7 +1054,9 @@ async function executeBackendMcpTool(
       }
 
       const vercelToken =
-        getConnectedProviderToken('vercel', { uid }) || process.env['VERCEL_TOKEN']?.trim() || null;
+        (await getConnectedProviderTokenAsync('vercel', { uid, fbIdToken })) ||
+        process.env['VERCEL_TOKEN']?.trim() ||
+        null;
 
       if (!vercelToken) {
         const msg =
@@ -1146,7 +1148,9 @@ async function executeBackendMcpTool(
       }
 
       const githubToken =
-        getConnectedProviderToken('github', { uid }) || process.env['GITHUB_TOKEN']?.trim() || null;
+        (await getConnectedProviderTokenAsync('github', { uid, fbIdToken })) ||
+        process.env['GITHUB_TOKEN']?.trim() ||
+        null;
 
       if (!githubToken) {
         const msg =

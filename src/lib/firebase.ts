@@ -440,7 +440,7 @@ export async function listCloudMemoriesFromFirestore(uid: string): Promise<Recor
     for (const d of snap.docs) {
       const data = d.data();
       const key = String(data.key ?? '');
-      if (!key) continue;
+      if (!key || key.startsWith('__oauth_')) continue;
       out[key] = {
         key,
         value: String(data.value ?? ''),

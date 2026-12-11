@@ -57,9 +57,9 @@ import {
 import {
   createProviderAuthorizationUrl,
   deployAppToVercelReal,
-  disconnectProvider,
-  getConnectedProviderToken,
-  getProviderConnectionsStatus,
+  disconnectProviderAsync,
+  getConnectedProviderTokenAsync,
+  getProviderConnectionsStatusAsync,
   handleProviderOAuthCallback,
   isAllowedRequestOrigin,
   pushAppToGithubReal,
@@ -122,7 +122,7 @@ function applyMcpPublicCors(_req: Request, res: Response, next: express.NextFunc
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id',
+    'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, X-Provider-Client-Id',
   );
   res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
   if (_req.method === 'OPTIONS') {
@@ -178,7 +178,15 @@ export function createApiApp(): express.Express {
   // Third-Party OAuth 2.0 + PKCE Provider Flows (GitHub & Vercel Popup Authorization)
   app.get('/api/oauth/providers/status', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
-    res.json(getProviderConnectionsStatus(req, user?.uid));
+    const idToken = extractBearerToken(req);
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
+    }
+    const status = await getProviderConnectionsStatusAsync(req, {
+      uid: user?.uid,
+      fbIdToken: user ? idToken : null,
+    });
+    res.json(status);
   });
 
   app.get('/api/oauth/providers/:provider/url', async (req: Request, res: Response) => {
@@ -188,6 +196,10 @@ export function createApiApp(): express.Express {
       return;
     }
     const user = await resolveOptionalAccountUser(req);
+    const idToken = extractBearerToken(req);
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
+    }
     const result = createProviderAuthorizationUrl(rawProvider, req, res, user?.uid);
     if ('error' in result) {
       res.status(400).json(result);
@@ -215,8 +227,16 @@ export function createApiApp(): express.Express {
       return;
     }
     const user = await resolveOptionalAccountUser(req);
-    disconnectProvider(rawProvider, req, res, user?.uid);
-    res.json(getProviderConnectionsStatus(req, user?.uid));
+    const idToken = extractBearerToken(req);
+    await disconnectProviderAsync(rawProvider, req, res, {
+      uid: user?.uid,
+      fbIdToken: user ? idToken : null,
+    });
+    const status = await getProviderConnectionsStatusAsync(req, {
+      uid: user?.uid,
+      fbIdToken: user ? idToken : null,
+    });
+    res.json(status);
   });
 
   // Backend MCP Endpoint (Streamable HTTP JSON-RPC 2.0)
@@ -435,7 +455,7 @@ export function createApiApp(): express.Express {
     }
 
     const vercelToken =
-      getConnectedProviderToken('vercel', { req, uid: user.uid }) ||
+      (await getConnectedProviderTokenAsync('vercel', { req, uid: user.uid, fbIdToken: idToken })) ||
       process.env['VERCEL_TOKEN']?.trim() ||
       null;
 
@@ -490,7 +510,7 @@ export function createApiApp(): express.Express {
     }
 
     const githubToken =
-      getConnectedProviderToken('github', { req, uid: user.uid }) ||
+      (await getConnectedProviderTokenAsync('github', { req, uid: user.uid, fbIdToken: idToken })) ||
       process.env['GITHUB_TOKEN']?.trim() ||
       null;
 

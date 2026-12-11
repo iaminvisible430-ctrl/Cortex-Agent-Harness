@@ -5,6 +5,8 @@ import type {
   ProviderConnectionsStatus,
 } from '../../shared/types.ts';
 
+const CLIENT_SID_KEY = 'cortex_oauth_client_sid';
+
 export interface ProviderSetupHint {
   provider: OAuthProviderId;
   message: string;
@@ -16,6 +18,30 @@ export function isTrustedOAuthOrigin(origin: string): boolean {
   return typeof window !== 'undefined' && origin === window.location.origin;
 }
 
+function readStoredClientSid(): string | null {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(CLIENT_SID_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredClientSid(sid: string | undefined): void {
+  if (!sid) return;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(CLIENT_SID_KEY, sid);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+export function getProviderClientHeaders(): Record<string, string> {
+  const sid = readStoredClientSid();
+  return sid ? { 'X-Provider-Client-Id': sid } : {};
+}
+
 export function useProviderOAuth(authUser: User | null) {
   const [status, setStatus] = useState<ProviderConnectionsStatus | null>(null);
   const [loadingProvider, setLoadingProvider] = useState<OAuthProviderId | null>(null);
@@ -24,6 +50,8 @@ export function useProviderOAuth(authUser: User | null) {
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const activeProviderRef = useRef<OAuthProviderId | null>(null);
+  const authAttemptStartedAtRef = useRef<number>(0);
 
   const stopPolling = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -37,10 +65,14 @@ export function useProviderOAuth(authUser: User | null) {
       const idToken = authUser ? await authUser.getIdToken() : null;
       const res = await fetch('/api/oauth/providers/status', {
         credentials: 'include',
-        headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+        headers: {
+          ...getProviderClientHeaders(),
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
       });
       if (res.ok) {
         const data = (await res.json()) as ProviderConnectionsStatus;
+        writeStoredClientSid(data.clientSessionId);
         setStatus(data);
         return data;
       }
@@ -55,34 +87,72 @@ export function useProviderOAuth(authUser: User | null) {
   }, [refreshStatus]);
 
   useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (!isTrustedOAuthOrigin(event.origin)) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
+    const onFocusOrVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (activeProviderRef.current) {
+        void refreshStatus();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [refreshStatus]);
 
-      const data = event.data as {
-        type?: string;
-        provider?: OAuthProviderId;
-        error?: string;
-      } | null;
-
-      if (data?.type === 'OAUTH_AUTH_SUCCESS') {
+  useEffect(() => {
+    const handleAuthMessage = (data: {
+      type?: string;
+      provider?: OAuthProviderId;
+      error?: string;
+    } | null) => {
+      if (!data?.type) return;
+      if (data.type === 'OAUTH_AUTH_SUCCESS') {
         stopPolling();
         popupRef.current = null;
+        activeProviderRef.current = null;
         setLoadingProvider(null);
         setError(null);
         setSetupHint(null);
         void refreshStatus();
-      } else if (data?.type === 'OAUTH_AUTH_ERROR') {
+      } else if (data.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
+        activeProviderRef.current = null;
         setLoadingProvider(null);
         setError(data.error || 'OAuth authorization failed.');
       }
     };
 
-    window.addEventListener('message', handleMessage);
+    const onWindowMessage = (event: MessageEvent) => {
+      if (!isTrustedOAuthOrigin(event.origin)) return;
+      if (!popupRef.current || event.source !== popupRef.current) return;
+      handleAuthMessage(
+        event.data as { type?: string; provider?: OAuthProviderId; error?: string } | null,
+      );
+    };
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel('cortex_oauth_channel');
+      bc.onmessage = (event: MessageEvent) => {
+        if (!activeProviderRef.current) return;
+        const payload = event.data as {
+          type?: string;
+          provider?: OAuthProviderId;
+          error?: string;
+        } | null;
+        if (payload?.provider === activeProviderRef.current) {
+          handleAuthMessage(payload);
+        }
+      };
+    }
+
+    window.addEventListener('message', onWindowMessage);
     return () => {
-      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('message', onWindowMessage);
+      bc?.close();
       stopPolling();
     };
   }, [refreshStatus, stopPolling]);
@@ -92,6 +162,8 @@ export function useProviderOAuth(authUser: User | null) {
       setError(null);
       setSetupHint(null);
       setLoadingProvider(provider);
+      activeProviderRef.current = provider;
+      authAttemptStartedAtRef.current = Date.now();
 
       const popup = window.open(
         'about:blank',
@@ -100,6 +172,7 @@ export function useProviderOAuth(authUser: User | null) {
       );
 
       if (!popup) {
+        activeProviderRef.current = null;
         setLoadingProvider(null);
         setError('Popups were blocked by your browser. Please allow popups and try again.');
         return false;
@@ -117,17 +190,24 @@ export function useProviderOAuth(authUser: User | null) {
         const idToken = authUser ? await authUser.getIdToken() : null;
         const res = await fetch(`/api/oauth/providers/${provider}/url`, {
           credentials: 'include',
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+          headers: {
+            ...getProviderClientHeaders(),
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
         });
         const data = (await res.json()) as {
           url?: string;
           error?: string;
           callbackUrl?: string;
           missingEnv?: string[];
+          clientSessionId?: string;
         };
+
+        writeStoredClientSid(data.clientSessionId);
 
         if (!res.ok || !data.url) {
           popup.close();
+          activeProviderRef.current = null;
           setLoadingProvider(null);
           if (data.missingEnv?.length && data.callbackUrl) {
             setSetupHint({
@@ -148,38 +228,94 @@ export function useProviderOAuth(authUser: User | null) {
 
         return await new Promise<boolean>((resolve) => {
           let settled = false;
+          let pollCount = 0;
 
           const finish = (ok: boolean) => {
             if (settled) return;
             settled = true;
+            stopPolling();
             window.removeEventListener('message', onPopupDone);
+            bc?.close();
+            activeProviderRef.current = null;
+            popupRef.current = null;
+            setLoadingProvider(null);
             resolve(ok);
+          };
+
+          const handleDonePayload = async (
+            payload: { type?: string; provider?: OAuthProviderId; error?: string } | null,
+          ) => {
+            if (!payload?.type) return;
+            if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+              await refreshStatus();
+              finish(true);
+            } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+              setError(payload.error || `${provider} OAuth authorization failed.`);
+              finish(false);
+            }
           };
 
           const onPopupDone = (ev: MessageEvent) => {
             if (!isTrustedOAuthOrigin(ev.origin)) return;
             if (ev.source !== popup) return;
-            const payload = ev.data as { type?: string } | null;
-            if (payload?.type === 'OAUTH_AUTH_SUCCESS') {
-              finish(true);
-            } else if (payload?.type === 'OAUTH_AUTH_ERROR') {
-              finish(false);
-            }
+            void handleDonePayload(
+              ev.data as { type?: string; provider?: OAuthProviderId; error?: string } | null,
+            );
           };
+
+          let bc: BroadcastChannel | null = null;
+          if (typeof BroadcastChannel !== 'undefined') {
+            bc = new BroadcastChannel('cortex_oauth_channel');
+            bc.onmessage = (ev: MessageEvent) => {
+              const payload = ev.data as {
+                type?: string;
+                provider?: OAuthProviderId;
+                error?: string;
+              } | null;
+              if (payload?.provider === provider) {
+                void handleDonePayload(payload);
+              }
+            };
+          }
 
           window.addEventListener('message', onPopupDone);
 
           pollTimerRef.current = window.setInterval(async () => {
-            if (!popup.closed) return;
-            stopPolling();
-            popupRef.current = null;
-            setLoadingProvider(null);
+            pollCount += 1;
+            const shouldRefresh = popup.closed || pollCount % 2 === 0;
+            if (!shouldRefresh) return;
+
             const updated = await refreshStatus();
             const isNowConnected = Boolean(
               provider === 'github' ? updated?.github.connected : updated?.vercel.connected,
             );
-            finish(isNowConnected);
-          }, 500);
+            if (isNowConnected) {
+              finish(true);
+              return;
+            }
+
+            if (
+              updated?.lastError &&
+              updated.lastError.provider === provider &&
+              updated.lastError.at >= authAttemptStartedAtRef.current - 5000
+            ) {
+              setError(updated.lastError.message);
+              finish(false);
+              return;
+            }
+
+            if (popup.closed) {
+              setError((prev) =>
+                prev || `${provider === 'github' ? 'GitHub' : 'Vercel'} popup closed before completing authorization.`,
+              );
+              finish(false);
+              return;
+            }
+
+            if (pollCount >= 240) {
+              finish(false);
+            }
+          }, 700);
         });
       } catch (err) {
         try {
@@ -187,6 +323,7 @@ export function useProviderOAuth(authUser: User | null) {
         } catch {
           // Ignore close failures
         }
+        activeProviderRef.current = null;
         setLoadingProvider(null);
         setError(err instanceof Error ? err.message : 'OAuth connection error.');
         return false;
@@ -203,10 +340,14 @@ export function useProviderOAuth(authUser: User | null) {
         const res = await fetch(`/api/oauth/providers/${provider}/disconnect`, {
           method: 'POST',
           credentials: 'include',
-          headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+          headers: {
+            ...getProviderClientHeaders(),
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
         });
         if (res.ok) {
           const data = (await res.json()) as ProviderConnectionsStatus;
+          writeStoredClientSid(data.clientSessionId);
           setStatus(data);
         }
       } catch (err) {

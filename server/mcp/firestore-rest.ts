@@ -460,3 +460,112 @@ export async function listMcpActivitiesFromFirestoreRest(
     return [];
   }
 }
+
+export async function saveSealedProviderRecordToFirestoreRest(
+  uid: string,
+  provider: 'github' | 'vercel',
+  sealedValue: string,
+  idToken: string,
+): Promise<boolean> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid || sealedValue.length > 3900) return false;
+  const cleanId = sanitizeDocId(`oauth_${provider}`);
+  const docName = `${base.docsRoot}/users/${uid}/memories/${cleanId}`;
+  const docUrl = `https://firestore.googleapis.com/v1/${docName}`;
+  const commitUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}:commit`;
+
+  try {
+    const existingRes = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    const exists = existingRes.ok;
+    const existingDoc = exists
+      ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
+      : null;
+
+    const fields: Record<string, FirestoreValue> = {
+      id: { stringValue: cleanId },
+      ownerId: { stringValue: uid },
+      key: { stringValue: `__oauth_${provider}` },
+      value: { stringValue: sealedValue },
+      pinned: { booleanValue: false },
+    };
+
+    const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
+      { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+    ];
+
+    if (exists && existingDoc?.fields?.createdAt) {
+      fields.createdAt = existingDoc.fields.createdAt;
+    } else {
+      updateTransforms.push({ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' });
+    }
+
+    const writeRes = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            ...(exists ? { currentDocument: { exists: true } } : { currentDocument: { exists: false } }),
+            update: {
+              name: docName,
+              fields,
+            },
+            updateTransforms,
+          },
+        ],
+      }),
+    });
+    return writeRes.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadSealedProviderRecordFromFirestoreRest(
+  uid: string,
+  provider: 'github' | 'vercel',
+  idToken: string,
+): Promise<string | null> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid) return null;
+  const cleanId = sanitizeDocId(`oauth_${provider}`);
+  const docUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}/memories/${cleanId}`;
+
+  try {
+    const res = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) return null;
+    const docData = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+    const val = fromFirestoreValue(docData.fields?.value);
+    return typeof val === 'string' && val.length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteSealedProviderRecordFromFirestoreRest(
+  uid: string,
+  provider: 'github' | 'vercel',
+  idToken: string,
+): Promise<boolean> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid) return false;
+  const cleanId = sanitizeDocId(`oauth_${provider}`);
+  const docUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}/memories/${cleanId}`;
+
+  try {
+    const res = await fetch(docUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    return res.ok || res.status === 404;
+  } catch {
+    return false;
+  }
+}

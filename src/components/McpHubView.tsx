@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useProviderOAuth } from '../lib/oauthPopup.ts';
+import { getProviderClientHeaders, useProviderOAuth } from '../lib/oauthPopup.ts';
 import type {
   AccountApp,
   McpActivity,
@@ -169,6 +169,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...getProviderClientHeaders(),
         },
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -222,6 +223,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...getProviderClientHeaders(),
         },
       });
       const data = (await res.json().catch(() => ({}))) as {
