@@ -214,7 +214,7 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
                 <span>{title} OAuth 2.0</span>
                 <span className="rounded bg-[#ECE8FF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]">
-                  PKCE S256
+                  {info?.authMode === 'integration' ? 'Integration' : 'PKCE S256'}
                 </span>
               </div>
               {info?.connected && info.account ? (

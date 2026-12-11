@@ -21,6 +21,7 @@ import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAcces
 import {
   deployAppToVercelReal,
   getConnectedProviderTokenAsync,
+  getConnectedVercelCredentialsAsync,
   pushAppToGithubReal,
 } from './provider-oauth.ts';
 
@@ -1053,14 +1054,12 @@ async function executeBackendMcpTool(
         };
       }
 
-      const vercelToken =
-        (await getConnectedProviderTokenAsync('vercel', { uid, fbIdToken })) ||
-        process.env['VERCEL_TOKEN']?.trim() ||
-        null;
+      const vercelCreds = await getConnectedVercelCredentialsAsync({ uid, fbIdToken });
+      const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
 
       if (!vercelToken) {
         const msg =
-          'Vercel account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect Vercel via OAuth 2.0 + PKCE before deploying.';
+          'Vercel account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect Vercel before deploying.';
         await track({
           status: 'error',
           summary: `deploy_to_vercel requires Vercel OAuth connection`,
@@ -1091,6 +1090,7 @@ async function executeBackendMcpTool(
           vercelToken,
           found,
           args.projectName ? String(args.projectName) : undefined,
+          vercelCreds?.teamId,
         );
         await track({
           status: 'success',

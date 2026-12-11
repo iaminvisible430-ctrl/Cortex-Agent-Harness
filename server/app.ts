@@ -59,6 +59,7 @@ import {
   deployAppToVercelReal,
   disconnectProviderAsync,
   getConnectedProviderTokenAsync,
+  getConnectedVercelCredentialsAsync,
   getProviderConnectionsStatusAsync,
   handleProviderOAuthCallback,
   isAllowedRequestOrigin,
@@ -454,10 +455,12 @@ export function createApiApp(): express.Express {
       return;
     }
 
-    const vercelToken =
-      (await getConnectedProviderTokenAsync('vercel', { req, uid: user.uid, fbIdToken: idToken })) ||
-      process.env['VERCEL_TOKEN']?.trim() ||
-      null;
+    const vercelCreds = await getConnectedVercelCredentialsAsync({
+      req,
+      uid: user.uid,
+      fbIdToken: idToken,
+    });
+    const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
 
     if (!vercelToken) {
       res.status(401).json({
@@ -471,7 +474,12 @@ export function createApiApp(): express.Express {
 
     try {
       const body = (req.body ?? {}) as { projectName?: string };
-      const deployed = await deployAppToVercelReal(vercelToken, appRecord, body.projectName);
+      const deployed = await deployAppToVercelReal(
+        vercelToken,
+        appRecord,
+        body.projectName,
+        vercelCreds?.teamId,
+      );
       await recordMcpActivityForUser(
         user.uid,
         {

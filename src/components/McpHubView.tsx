@@ -680,7 +680,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                           <span>{label}</span>
                           <span className="rounded bg-[#ECE8FF] px-1 py-0.5 font-mono text-[9.5px] text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]">
-                            PKCE
+                            {info?.authMode === 'integration' ? 'INTEGRATION' : 'PKCE'}
                           </span>
                         </div>
                         {info?.connected && info.account ? (
