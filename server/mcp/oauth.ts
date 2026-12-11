@@ -78,12 +78,16 @@ function deriveClientSecret(clientId: string): string {
 }
 
 export function getPublicOrigin(req: Request): string {
-  const protoHeader = req.headers['x-forwarded-proto'];
+  const protoHeader = req.headers['x-forwarded-proto'] || req.headers['x-vercel-forwarded-proto'];
   const proto =
     (Array.isArray(protoHeader) ? protoHeader[0] : protoHeader)?.split(',')[0]?.trim() ||
     req.protocol ||
     'https';
-  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  const hostHeader =
+    req.headers['x-forwarded-host'] ||
+    req.headers['x-vercel-forwarded-host'] ||
+    req.headers.host ||
+    'cortex-agent-harness.vercel.app';
   const host = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader).split(',')[0].trim();
   return `${proto}://${host}`;
 }

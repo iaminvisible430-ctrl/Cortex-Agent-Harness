@@ -127,15 +127,17 @@ async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccount
   return verifyFirebaseIdToken(bearer);
 }
 
-function applyMcpPublicCors(_req: Request, res: Response, next: express.NextFunction): void {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function applyMcpPublicCors(req: Request, res: Response, next: express.NextFunction): void {
+  const origin = req.headers.origin || '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, X-Provider-Client-Id',
   );
   res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
-  if (_req.method === 'OPTIONS') {
+  if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
   }
