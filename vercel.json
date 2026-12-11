@@ -10,6 +10,22 @@
   },
   "rewrites": [
     {
+      "source": "/.well-known/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/oauth/register",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/oauth/token",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/oauth/revoke",
+      "destination": "/api/index.ts"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index.ts"
     },

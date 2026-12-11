@@ -23,6 +23,7 @@ import { FilesView } from './components/FilesView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
 import { McpHubView } from './components/McpHubView.tsx';
+import { OAuthConsentView } from './components/OAuthConsentView.tsx';
 import { Sidebar, type SidebarTab } from './components/Sidebar.tsx';
 import { TerminalView } from './components/TerminalView.tsx';
 import {
@@ -55,6 +56,8 @@ interface PendingApprovalItem {
 }
 
 export default function App() {
+  const isOAuthAuthorizeRoute =
+    typeof window !== 'undefined' && window.location.pathname === '/oauth/authorize';
   const [activeTab, setActiveTab] = useState<SidebarTab>('chat');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -288,16 +291,24 @@ export default function App() {
         if (user.displayName && !userName) {
           setUserName(user.displayName);
         }
-        void syncAccountData(user);
+        if (!isOAuthAuthorizeRoute) {
+          void syncAccountData(user);
+        }
       } else {
         setMcpTokens([]);
       }
-      void refreshMcpServers(activeSessionId);
+      if (!isOAuthAuthorizeRoute) {
+        void refreshMcpServers(activeSessionId);
+      }
     });
     return unsub;
-  }, [activeSessionId, refreshMcpServers, syncAccountData, userName]);
+  }, [activeSessionId, isOAuthAuthorizeRoute, refreshMcpServers, syncAccountData, userName]);
 
   useEffect(() => {
+    if (isOAuthAuthorizeRoute) {
+      setLoading(false);
+      return;
+    }
     async function bootstrap() {
       try {
         const [presetRes, sessionRes] = await Promise.all([
@@ -349,7 +360,7 @@ export default function App() {
       }
     }
     void bootstrap();
-  }, [refreshMcpServers]);
+  }, [isOAuthAuthorizeRoute, refreshMcpServers]);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0],
@@ -957,6 +968,17 @@ export default function App() {
       lastPromptAssembly: null,
     }));
   };
+
+  if (isOAuthAuthorizeRoute) {
+    return (
+      <OAuthConsentView
+        authUser={authUser}
+        authLoading={authLoading}
+        onSignIn={handleSignIn}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
 
   if (loading || !activeSession) {
     return (

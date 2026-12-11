@@ -235,7 +235,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 </h2>
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Let Gemini, ChatGPT, or Claude connect directly to this app via MCP to create and edit apps saved on your account.
+                Supports <span className="font-medium text-slate-700 dark:text-slate-200">Standard OAuth 2.1</span> (PKCE + Dynamic Client Registration) for Google Gemini, ChatGPT, and Claude connectors — or use personal Bearer tokens below for CLI/custom clients.
               </p>
             </div>
             <div className="flex w-full sm:w-auto items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 sm:py-1.5 font-mono text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">

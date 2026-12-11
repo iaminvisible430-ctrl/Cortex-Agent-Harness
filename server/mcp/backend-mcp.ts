@@ -7,6 +7,7 @@ import type { AccountApp, McpTokenMeta, WorkspaceFile } from '../../shared/types
 import { bundleWorkspacePreview } from '../harness/preview-bundler.ts';
 import { createSessionRecord } from '../harness/session-store.ts';
 import { runTerminalCommand } from '../harness/terminal.ts';
+import { buildWwwAuthenticateHeader, verifyOAuthAccessToken } from './oauth.ts';
 
 export interface VerifiedAccountUser {
   uid: string;
@@ -25,7 +26,6 @@ export interface VerifiedMcpTokenPayload {
 
 const APPS_STORE_PATH = path.join('/tmp', 'cortex-account-apps.json');
 const REVOKED_TOKENS_PATH = path.join('/tmp', 'cortex-mcp-revoked.json');
-const SECRET_FILE_PATH = path.join('/tmp', '.cortex-mcp-hmac-secret');
 
 interface GlobalMcpState {
   accountApps?: Map<string, Map<string, AccountApp>>;
@@ -61,23 +61,10 @@ function getSigningSecret(): Buffer {
   if (process.env.MCP_SIGNING_SECRET) {
     return createHash('sha256').update(process.env.MCP_SIGNING_SECRET).digest();
   }
-  if (state.signingSecret) return state.signingSecret;
-  try {
-    if (fs.existsSync(SECRET_FILE_PATH)) {
-      const hex = fs.readFileSync(SECRET_FILE_PATH, 'utf8').trim();
-      if (hex.length >= 64) {
-        state.signingSecret = Buffer.from(hex, 'hex');
-        return state.signingSecret;
-      }
-    }
-    const generated = randomBytes(32);
-    fs.writeFileSync(SECRET_FILE_PATH, generated.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-    state.signingSecret = generated;
-    return generated;
-  } catch {
+  if (!state.signingSecret) {
     state.signingSecret = randomBytes(32);
-    return state.signingSecret;
   }
+  return state.signingSecret;
 }
 
 function getAppsMap(): Map<string, Map<string, AccountApp>> {
@@ -241,6 +228,20 @@ export function revokeMcpTokenId(tokenId: string): void {
 
 export function verifyMcpBearerToken(rawToken: string): VerifiedMcpTokenPayload | null {
   const token = rawToken.trim();
+  if (!token) return null;
+
+  if (token.startsWith('ctx_oauth_')) {
+    const oauthPayload = verifyOAuthAccessToken(token);
+    if (!oauthPayload) return null;
+    return {
+      uid: oauthPayload.uid,
+      email: oauthPayload.email,
+      tokenId: oauthPayload.tokenId,
+      clientTarget: 'universal',
+      iat: Math.max(0, oauthPayload.exp - 3600 * 1000),
+    };
+  }
+
   if (!token.startsWith('ctx_mcp_')) return null;
   const body = token.slice('ctx_mcp_'.length);
   const dotIdx = body.lastIndexOf('.');
@@ -650,15 +651,31 @@ async function executeBackendMcpTool(
 }
 
 export function handleBackendMcpInfo(req: Request, res: Response): void {
+  const bearer = extractBearerToken(req);
+  const tokenPayload = verifyMcpBearerToken(bearer);
+  const allowPublicInfo = req.query.info === '1';
+
+  if (!tokenPayload && !allowPublicInfo) {
+    res.setHeader('WWW-Authenticate', buildWwwAuthenticateHeader(req));
+    res.status(401).json({
+      error: 'unauthorized',
+      error_description:
+        'Authentication required. Use OAuth 2.1 discovery (/.well-known/oauth-protected-resource) or supply a Bearer token.',
+    });
+    return;
+  }
+
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
-  const endpoint = `${proto}://${host}/api/mcp`;
+  const origin = `${Array.isArray(proto) ? proto[0] : proto}://${Array.isArray(host) ? host[0] : host}`;
+  const endpoint = `${origin}/api/mcp`;
   res.json({
     server: 'cortex-backend-mcp',
     protocolVersion: '2024-11-05',
     transport: 'streamable-http-jsonrpc',
     endpoint,
-    authentication: 'Bearer <ctx_mcp_...> (Account-bound token generated in Cortex MCP Hub)',
+    authentication: 'OAuth 2.1 (PKCE + Dynamic Client Registration) or Bearer <ctx_mcp_...>',
+    oauthProtectedResourceMetadata: `${origin}/.well-known/oauth-protected-resource`,
     tools: BACKEND_MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
   });
 }
@@ -667,13 +684,14 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
   const bearer = extractBearerToken(req);
   const tokenPayload = verifyMcpBearerToken(bearer);
   if (!tokenPayload) {
+    res.setHeader('WWW-Authenticate', buildWwwAuthenticateHeader(req));
     res.status(401).json({
       jsonrpc: '2.0',
       id: (req.body as { id?: unknown })?.id ?? null,
       error: {
         code: -32001,
         message:
-          'Unauthorized: Valid account-bound Bearer token (ctx_mcp_...) required. Sign in to Cortex and create a token in MCP Hub.',
+          'Unauthorized: Standard OAuth 2.1 Bearer token or account-bound ctx_mcp_ token required.',
       },
     });
     return;
@@ -711,6 +729,10 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     }
 
     case 'notifications/initialized': {
+      if (body.id === undefined || body.id === null) {
+        res.status(202).end();
+        return;
+      }
       res.json({ jsonrpc: '2.0', id: rpcId, result: {} });
       return;
     }

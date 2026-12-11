@@ -41,6 +41,15 @@ import {
   verifyFirebaseIdToken,
   type VerifiedAccountUser,
 } from './mcp/backend-mcp.ts';
+import {
+  handleApproveAuthorizeRequest,
+  handleAuthorizationServerMetadata,
+  handleDynamicClientRegister,
+  handleOAuthRevoke,
+  handleOAuthToken,
+  handleProtectedResourceMetadata,
+  handleValidateAuthorizeRequest,
+} from './mcp/oauth.ts';
 
 function ensureHydratedSession(
   id: string,
@@ -83,13 +92,36 @@ function refreshSessionPlugins(session: SessionState): SessionState {
 
 async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccountUser | null> {
   const bearer = extractBearerToken(req);
-  if (!bearer || bearer.startsWith('ctx_mcp_')) return null;
+  if (
+    !bearer ||
+    bearer.startsWith('ctx_mcp_') ||
+    bearer.startsWith('ctx_oauth_') ||
+    bearer.startsWith('ctx_cli_')
+  ) {
+    return null;
+  }
   return verifyFirebaseIdToken(bearer);
+}
+
+function applyMcpPublicCors(_req: Request, res: Response, next: express.NextFunction): void {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id',
+  );
+  res.setHeader('Access-Control-Expose-Headers', 'WWW-Authenticate, Mcp-Session-Id');
+  if (_req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
 }
 
 export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
+  app.use(express.urlencoded({ extended: false }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
@@ -99,6 +131,34 @@ export function createApiApp(): express.Express {
       vercel: Boolean(process.env.VERCEL),
     });
   });
+
+  // OAuth 2.1 Discovery & Endpoints (RFC 9728, RFC 8414, RFC 7591 + PKCE S256)
+  app.use(
+    [
+      '/.well-known/*',
+      '/api/mcp',
+      '/api/oauth/*',
+      '/oauth/register',
+      '/oauth/token',
+      '/oauth/revoke',
+    ],
+    applyMcpPublicCors,
+  );
+  app.get('/.well-known/oauth-protected-resource', handleProtectedResourceMetadata);
+  app.get('/.well-known/oauth-protected-resource/api/mcp', handleProtectedResourceMetadata);
+  app.get('/.well-known/oauth-authorization-server', handleAuthorizationServerMetadata);
+  app.get('/.well-known/oauth-authorization-server/api/mcp', handleAuthorizationServerMetadata);
+  app.get('/.well-known/openid-configuration', handleAuthorizationServerMetadata);
+  app.post('/api/oauth/register', handleDynamicClientRegister);
+  app.post('/oauth/register', handleDynamicClientRegister);
+  app.get('/api/oauth/validate', handleValidateAuthorizeRequest);
+  app.post('/api/oauth/approve', (req: Request, res: Response) => {
+    void handleApproveAuthorizeRequest(req, res);
+  });
+  app.post('/api/oauth/token', handleOAuthToken);
+  app.post('/oauth/token', handleOAuthToken);
+  app.post('/api/oauth/revoke', handleOAuthRevoke);
+  app.post('/oauth/revoke', handleOAuthRevoke);
 
   // Backend MCP Endpoint (Streamable HTTP JSON-RPC 2.0)
   app.get('/api/mcp', handleBackendMcpInfo);
