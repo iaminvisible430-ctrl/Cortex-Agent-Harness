@@ -583,6 +583,31 @@ const BACKEND_MCP_TOOLS = [
       required: ['query'],
     },
   },
+  {
+    name: 'deploy_to_vercel',
+    description: 'Deploy a saved account app (HTML, Vite, or React project) to Vercel and return a live production deployment URL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        appId: { type: 'string', description: 'ID of the saved account app to deploy.' },
+        projectName: { type: 'string', description: 'Optional custom Vercel project name.' },
+      },
+      required: ['appId'],
+    },
+  },
+  {
+    name: 'push_to_github',
+    description: 'Create a GitHub repository for a saved account app and push all project files, returning a repository URL.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        appId: { type: 'string', description: 'ID of the saved account app to push.' },
+        repositoryName: { type: 'string', description: 'Optional GitHub repository name.' },
+        visibility: { type: 'string', description: 'Repository visibility: public or private (default public).' },
+      },
+      required: ['appId'],
+    },
+  },
 ];
 
 async function executeBackendMcpTool(

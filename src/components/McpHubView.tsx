@@ -3,8 +3,11 @@ import type { User } from 'firebase/auth';
 import {
   AppWindow,
   Check,
+  Cloud,
   Copy,
   ExternalLink,
+  GitBranch,
+  Globe,
   KeyRound,
   Lock,
   LogIn,
@@ -16,6 +19,7 @@ import {
   ShieldCheck,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import type { AccountApp, McpServerDefinition, McpTokenMeta, SessionState } from '../../shared/types.ts';
@@ -77,9 +81,48 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [savingApp, setSavingApp] = useState(false);
   const [toolOutput, setToolOutput] = useState<{ serverId: string; data: unknown } | null>(null);
   const [invokingServerId, setInvokingServerId] = useState<string | null>(null);
+  const [previewApp, setPreviewApp] = useState<AccountApp | null>(null);
+  const [deployResult, setDeployResult] = useState<{ appId: string; url: string; inspect: string } | null>(null);
+  const [githubResult, setGithubResult] = useState<{ appId: string; url: string } | null>(null);
+  const [deployingId, setDeployingId] = useState<string | null>(null);
+  const [pushingId, setPushingId] = useState<string | null>(null);
 
   const mcpEndpoint =
     typeof window !== 'undefined' ? `${window.location.origin}/api/mcp` : 'https://your-app/api/mcp';
+
+  const handleDeployVercel = async (app: AccountApp) => {
+    setDeployingId(app.id);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const res = await fetch(`/api/account/apps/${app.id}/deploy-vercel`, {
+        method: 'POST',
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { deploymentUrl: string; inspectUrl: string };
+        setDeployResult({ appId: app.id, url: data.deploymentUrl, inspect: data.inspectUrl });
+      }
+    } finally {
+      setDeployingId(null);
+    }
+  };
+
+  const handlePushGithub = async (app: AccountApp) => {
+    setPushingId(app.id);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const res = await fetch(`/api/account/apps/${app.id}/push-github`, {
+        method: 'POST',
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { repoUrl: string };
+        setGithubResult({ appId: app.id, url: data.repoUrl });
+      }
+    } finally {
+      setPushingId(null);
+    }
+  };
 
   const filteredServers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -666,6 +709,44 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
           </div>
         </section>
       </div>
+      {previewApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div className="flex h-[90vh] w-full max-w-5xl flex-col rounded-3xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/80 px-5 py-3">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4 text-[#7C68EE]" />
+                <span className="font-display text-sm font-semibold text-white">
+                  Live Preview: {previewApp.name}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDeployVercel(previewApp)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 cursor-pointer"
+                >
+                  <Cloud className="h-3 w-3" />
+                  <span>Deploy Vercel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewApp(null)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-white">
+              <iframe
+                src={`/api/account/apps/${previewApp.id}/preview`}
+                title={previewApp.name}
+                className="h-full w-full border-0"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

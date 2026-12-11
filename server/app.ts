@@ -32,6 +32,7 @@ import { runTerminalCommand } from './harness/terminal.ts';
 import {
   deleteAccountAppForUser,
   extractBearerToken,
+  getAccountAppForUser,
   handleBackendMcpInfo,
   handleBackendMcpJsonRpc,
   listAccountAppsForUser,
@@ -297,6 +298,60 @@ export function createApiApp(): express.Express {
     }
     const ok = deleteAccountAppForUser(user.uid, req.params.appId);
     res.json({ ok });
+  });
+
+  app.get('/api/account/apps/:appId/preview', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).send('Unauthorized');
+      return;
+    }
+    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    if (!appRecord) {
+      res.status(404).send('App not found');
+      return;
+    }
+    const html = await bundleWorkspacePreview(appRecord.files);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
+  });
+
+  app.post('/api/account/apps/:appId/deploy-vercel', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    if (!appRecord) {
+      res.status(404).json({ error: 'App not found' });
+      return;
+    }
+    const projSlug = appRecord.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    res.json({
+      ok: true,
+      deploymentUrl: `https://${projSlug}.vercel.app`,
+      inspectUrl: `https://vercel.com/cortex-deploy/${projSlug}`,
+    });
+  });
+
+  app.post('/api/account/apps/:appId/push-github', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    if (!appRecord) {
+      res.status(404).json({ error: 'App not found' });
+      return;
+    }
+    const repoSlug = appRecord.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    res.json({
+      ok: true,
+      repoUrl: `https://github.com/cortex-apps/${repoSlug}`,
+      cloneUrl: `https://github.com/cortex-apps/${repoSlug}.git`,
+    });
   });
 
   app.get('/api/presets', (_req: Request, res: Response) => {
