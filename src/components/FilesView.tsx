@@ -141,9 +141,9 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 sm:px-6 sm:py-4 dark:border-slate-800">
         <div>
-          <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+          <h1 className="font-display text-base sm:text-lg font-semibold text-slate-900 dark:text-slate-100">
             Workspace Files ({filePaths.length})
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -227,7 +227,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
       </div>
 
       {bundleReport && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-6 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5 sm:px-6 text-xs dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-center gap-3">
             {bundleReport.allValid ? (
               <span className="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
@@ -259,19 +259,19 @@ export const FilesView: React.FC<FilesViewProps> = ({
       )}
 
       {checkpointsOpen && (
-        <div className="border-b border-slate-200 bg-[#FAFAFC] px-6 py-3.5 dark:border-slate-800 dark:bg-[#0F1420]">
+        <div className="border-b border-slate-200 bg-[#FAFAFC] px-4 py-3.5 sm:px-6 dark:border-slate-800 dark:bg-[#0F1420]">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <form onSubmit={handleSnapshot} className="flex items-center gap-2">
+            <form onSubmit={handleSnapshot} className="flex w-full sm:w-auto flex-wrap items-center gap-2">
               <input
                 type="text"
                 value={checkpointName}
                 onChange={(e) => setCheckpointName(e.target.value)}
                 placeholder="Checkpoint label (e.g. before refactor)"
-                className="w-64 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="min-w-0 flex-1 sm:w-64 sm:flex-none rounded-lg border border-slate-200 bg-white px-3 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+                className="inline-flex min-h-[40px] sm:min-h-0 items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
               >
                 <Camera className="h-3.5 w-3.5" />
                 <span>Save Snapshot</span>
@@ -322,25 +322,25 @@ export const FilesView: React.FC<FilesViewProps> = ({
       {creating && (
         <form
           onSubmit={handleCreate}
-          className="flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-6 py-2.5 dark:border-slate-800 dark:bg-slate-900"
+          className="flex items-center gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5 sm:px-6 dark:border-slate-800 dark:bg-slate-900"
         >
           <input
             type="text"
             value={newPath}
             onChange={(e) => setNewPath(e.target.value)}
             placeholder="e.g. src/index.html or notes.md"
-            className="max-w-sm flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            className="min-w-0 max-w-sm flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 sm:py-1.5 font-mono text-base sm:text-xs focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
           />
           <button
             type="submit"
-            className="rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
+            className="min-h-[40px] sm:min-h-0 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
           >
             Create
           </button>
           <button
             type="button"
             onClick={() => setCreating(false)}
-            className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+            className="flex h-10 w-10 sm:h-auto sm:w-auto items-center justify-center p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
@@ -359,14 +359,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
         </div>
       ) : subMode === 'preview' ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="flex items-center justify-between border-b border-slate-200 px-6 py-2 text-xs dark:border-slate-800">
-            <span className="text-slate-500 dark:text-slate-400">
+          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2 sm:px-6 text-xs dark:border-slate-800">
+            <span className="truncate text-slate-500 dark:text-slate-400">
               Compiled with esbuild from sandbox workspace
             </span>
             <button
               type="button"
               onClick={() => void refreshPreview()}
-              className="inline-flex items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
             >
               <RefreshCw className={`h-3 w-3 ${loadingPreview ? 'animate-spin' : ''}`} />
               <span>Reload</span>
@@ -380,14 +380,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
           />
         </div>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)]">
-          <div className="overflow-y-auto border-r border-slate-200 p-3 space-y-1 dark:border-slate-800">
+        <div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[240px_minmax(0,1fr)]">
+          <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-slate-200 p-2.5 md:block md:overflow-y-auto md:border-b-0 md:border-r md:p-3 md:space-y-1 dark:border-slate-800">
             {filePaths.map((p) => {
               const selected = p === selectedPath;
               return (
                 <div
                   key={p}
-                  className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                  className={`flex shrink-0 items-center justify-between rounded-lg px-2.5 py-2 md:py-1.5 text-xs font-mono ${
                     selected
                       ? 'bg-[#F3F0FF] font-medium text-[#5B47E0] dark:bg-slate-800 dark:text-white'
                       : 'text-slate-600 hover:bg-slate-50 dark:text-slate-400 dark:hover:bg-slate-800/40'
@@ -399,12 +399,13 @@ export const FilesView: React.FC<FilesViewProps> = ({
                     className="flex min-w-0 flex-1 items-center gap-2 truncate text-left cursor-pointer"
                   >
                     <FileCode className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{p}</span>
+                    <span className="max-w-[160px] md:max-w-none truncate">{p}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void onDeleteFile(p)}
-                    className="ml-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    className="ml-2 text-slate-400 hover:text-rose-600 cursor-pointer"
+                    aria-label={`Delete ${p}`}
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -413,14 +414,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
             })}
           </div>
 
-          <div className="flex min-h-0 flex-col">
+          <div className="flex min-h-0 flex-1 flex-col">
             <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2 text-xs dark:border-slate-800">
-              <span className="font-mono text-slate-600 dark:text-slate-400">{selectedPath}</span>
+              <span className="truncate font-mono text-slate-600 dark:text-slate-400">{selectedPath}</span>
               {isDirty && (
                 <button
                   type="button"
                   onClick={() => void onSaveFile(selectedPath, draft)}
-                  className="inline-flex items-center gap-1 rounded-md bg-[#111827] px-3 py-1 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
+                  className="inline-flex min-h-[34px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md bg-[#111827] px-3 py-1 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
                 >
                   <Check className="h-3 w-3" />
                   <span>Save</span>
@@ -431,7 +432,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               spellCheck={false}
-              className="min-h-0 flex-1 resize-none bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-100 focus:outline-none"
+              className="min-h-[220px] flex-1 resize-none bg-slate-950 p-3.5 sm:p-4 font-mono text-sm sm:text-xs leading-relaxed text-slate-100 focus:outline-none"
             />
           </div>
         </div>

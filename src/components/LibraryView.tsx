@@ -49,18 +49,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const sessionList = Object.values(session.memory).sort((a, b) => b.updatedAt - a.updatedAt);
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-7">
-      <div className="mx-auto max-w-5xl space-y-8">
+    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-7">
+      <div className="mx-auto max-w-5xl space-y-6 sm:space-y-8">
         <div className="border-b border-slate-200 pb-5 dark:border-slate-800">
-          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             Memory & Prompt Library
           </h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
             Global memories persist across every chat and are injected into the AI&apos;s system context automatically.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-6 sm:gap-8 lg:grid-cols-2">
           {/* AI Context Memory */}
           <section className="space-y-4">
             <div className="flex items-center justify-between">
@@ -79,19 +79,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               onSubmit={handleAddMemory}
               className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
             >
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
                   type="text"
                   required
                   value={memKey}
                   onChange={(e) => setMemKey(e.target.value)}
                   placeholder="Memory key (e.g. code.style)"
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
                 <select
                   value={memScope}
                   onChange={(e) => setMemScope(e.target.value as 'global' | 'session')}
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 >
                   <option value="global">Global (all chats)</option>
                   <option value="session">Session (this chat)</option>
@@ -103,11 +103,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 value={memVal}
                 onChange={(e) => setMemVal(e.target.value)}
                 placeholder="Fact, preference, or project constraint to inject into AI context..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <button
                 type="submit"
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+                className="inline-flex min-h-[44px] sm:min-h-0 w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Save Memory Entry</span>
@@ -169,7 +169,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 value={promptTitle}
                 onChange={(e) => setPromptTitle(e.target.value)}
                 placeholder="Prompt title"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <textarea
                 rows={3}
@@ -177,11 +177,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 value={promptContent}
                 onChange={(e) => setPromptContent(e.target.value)}
                 placeholder="Reusable prompt text..."
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <button
                 type="submit"
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+                className="inline-flex min-h-[44px] sm:min-h-0 w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Add Prompt</span>

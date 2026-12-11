@@ -53,7 +53,7 @@ function CodeBlock({
 
 export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => {
   return (
-    <div className="cortex-markdown text-sm leading-relaxed text-slate-800 dark:text-slate-200">
+    <div className="cortex-markdown min-w-0 break-words text-sm leading-relaxed text-slate-800 dark:text-slate-200">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{

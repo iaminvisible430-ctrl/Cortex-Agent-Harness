@@ -15,7 +15,9 @@ import type {
   TerminalEntry,
   ToolCallRecord,
 } from '../shared/types.ts';
+import { FolderOpen, Menu, MessageSquare, Plus, Server, Terminal } from 'lucide-react';
 import { ChatWorkspace } from './components/ChatWorkspace.tsx';
+import { CortexLogoMark } from './components/CortexOrb.tsx';
 import { ExploreView } from './components/ExploreView.tsx';
 import { FilesView } from './components/FilesView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
@@ -55,6 +57,8 @@ interface PendingApprovalItem {
 export default function App() {
   const [activeTab, setActiveTab] = useState<SidebarTab>('chat');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobileKeyboardActive, setMobileKeyboardActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -137,6 +141,41 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'TEXTAREA' ||
+          (target.tagName === 'INPUT' &&
+            !['checkbox', 'radio', 'file', 'button', 'submit'].includes(
+              (target as HTMLInputElement).type,
+            )))
+      ) {
+        setMobileKeyboardActive(true);
+      }
+    };
+    const onFocusOut = () => {
+      setTimeout(() => {
+        const active = document.activeElement as HTMLElement | null;
+        const stillEditing =
+          active &&
+          (active.tagName === 'TEXTAREA' ||
+            (active.tagName === 'INPUT' &&
+              !['checkbox', 'radio', 'file', 'button', 'submit'].includes(
+                (active as HTMLInputElement).type,
+              )));
+        if (!stillEditing) setMobileKeyboardActive(false);
+      }, 120);
+    };
+    window.addEventListener('focusin', onFocusIn);
+    window.addEventListener('focusout', onFocusOut);
+    return () => {
+      window.removeEventListener('focusin', onFocusIn);
+      window.removeEventListener('focusout', onFocusOut);
+    };
   }, []);
 
   useEffect(() => {
@@ -929,20 +968,32 @@ export default function App() {
 
   const connectedMcpCount = mcpServers.filter((s) => s.connected).length;
 
+  const mobileTabLabels: Record<SidebarTab, string> = {
+    chat: 'Cortex',
+    explore: 'Explore',
+    terminal: 'Terminal',
+    mcp: 'MCP Hub',
+    library: 'Library',
+    files: 'Files',
+    history: 'History',
+  };
+
   return (
-    <div className="flex h-full w-full bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-0 md:p-3 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
+    <div className="flex h-dvh w-full bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-0 md:p-3 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
       <div className="flex min-h-0 flex-1 overflow-hidden bg-white md:rounded-2xl md:border md:border-slate-200/80 md:shadow-[0_12px_40px_rgba(15,23,42,0.08)] dark:bg-[#0B0F17] dark:md:border-slate-800">
         <Sidebar
           sessions={sessions}
           activeSessionId={activeSession.id}
           activeTab={activeTab}
           collapsed={sidebarCollapsed}
+          mobileOpen={mobileMenuOpen}
           searchQuery={searchQuery}
           userName={userName}
           authUser={authUser}
           darkMode={darkMode}
           searchInputRef={searchInputRef}
           onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+          onCloseMobile={() => setMobileMenuOpen(false)}
           onNewChat={() => void handleNewChat()}
           onSelectSession={setActiveSessionId}
           onDeleteSession={(id) => void handleDeleteSession(id)}
@@ -957,35 +1008,37 @@ export default function App() {
           onToggleDarkMode={() => setDarkMode((d) => !d)}
         />
 
-        <div className="flex min-w-0 flex-1 flex-col">
-          {/* Mobile bar */}
-          <div className="flex md:hidden items-center justify-between overflow-x-auto border-b border-slate-200 bg-[#F7F7F9] px-4 py-2.5 dark:border-slate-800 dark:bg-[#0F1420]">
-            <div className="flex items-center gap-1.5">
-              {(['chat', 'explore', 'terminal', 'mcp', 'library', 'files', 'history'] as SidebarTab[]).map(
-                (tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    onClick={() => setActiveTab(tab)}
-                    className={`rounded-lg px-2 py-1 text-xs font-medium capitalize ${
-                      activeTab === tab
-                        ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-800 dark:text-white'
-                        : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    {tab}
-                  </button>
-                ),
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleNewChat()}
-              className="ml-2 shrink-0 rounded-lg bg-[#111827] px-2.5 py-1 text-xs font-medium text-white dark:bg-[#7C68EE]"
-            >
-              + New
-            </button>
-          </div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* Compact Mobile Top Bar for non-chat sections (chat integrates menu into its single header) */}
+          {activeTab !== 'chat' && (
+            <header className="flex md:hidden h-13 shrink-0 items-center justify-between border-b border-slate-200/80 bg-white/95 px-2.5 backdrop-blur-md pt-safe dark:border-slate-800 dark:bg-[#0B0F17]/95">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="Open navigation drawer"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 cursor-pointer dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <Menu className="h-5 w-5" />
+                </button>
+                <div className="flex min-w-0 items-center gap-2">
+                  <CortexLogoMark size={20} />
+                  <span className="truncate font-display text-sm font-semibold text-slate-900 dark:text-white">
+                    {mobileTabLabels[activeTab]}
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleNewChat()}
+                className="inline-flex min-h-[40px] shrink-0 items-center gap-1 rounded-xl bg-[#111827] px-3 py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>New chat</span>
+              </button>
+            </header>
+          )}
 
           {activeTab === 'chat' && (
             <ChatWorkspace
@@ -1000,6 +1053,7 @@ export default function App() {
               pendingApproval={pendingApproval}
               errorMessage={errorMessage}
               connectedMcpCount={connectedMcpCount}
+              onOpenMobileMenu={() => setMobileMenuOpen(true)}
               onUpdatePreset={handleUpdatePreset}
               onUpdatePermission={handleUpdatePermission}
               onToggleTool={handleToggleTool}
@@ -1084,6 +1138,54 @@ export default function App() {
           )}
 
           {activeTab === 'history' && <HistoryView session={activeSession} />}
+
+          {/* Mobile Thumb-Zone Bottom Tab Bar (hidden during active keyboard input & on desktop) */}
+          {!mobileKeyboardActive && (
+            <nav
+              aria-label="Mobile quick navigation"
+              className="grid md:hidden shrink-0 grid-cols-5 items-center border-t border-slate-200/80 bg-white/95 pt-1 pb-safe backdrop-blur-md dark:border-slate-800 dark:bg-[#0B0F17]/95"
+            >
+              {(
+                [
+                  { id: 'chat', label: 'Chat', icon: MessageSquare },
+                  { id: 'terminal', label: 'Terminal', icon: Terminal },
+                  { id: 'mcp', label: 'MCP', icon: Server },
+                  { id: 'files', label: 'Files', icon: FolderOpen },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium tracking-tight transition-colors cursor-pointer ${
+                      active
+                        ? 'text-[#6D5DF6] dark:text-[#A78BFA]'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <Icon className="h-[19px] w-[19px]" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium tracking-tight transition-colors cursor-pointer ${
+                  activeTab === 'explore' || activeTab === 'library' || activeTab === 'history'
+                    ? 'text-[#6D5DF6] dark:text-[#A78BFA]'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                <Menu className="h-[19px] w-[19px]" />
+                <span>More</span>
+              </button>
+            </nav>
+          )}
         </div>
       </div>
 
@@ -1120,19 +1222,19 @@ export default function App() {
               value={nameDraft}
               onChange={(e) => setNameDraft(e.target.value)}
               placeholder="Your name (leave empty for generic greeting)"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-base sm:text-sm text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setEditingName(false)}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+                className="min-h-[44px] sm:min-h-0 rounded-xl sm:rounded-lg border border-slate-200 px-4 sm:px-3 py-2 sm:py-1.5 text-xs font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:text-slate-300"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-[#111827] px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
+                className="min-h-[44px] sm:min-h-0 rounded-xl sm:rounded-lg bg-[#111827] px-4 sm:px-3.5 py-2 sm:py-1.5 text-xs font-medium text-white cursor-pointer dark:bg-[#7C68EE]"
               >
                 Save
               </button>

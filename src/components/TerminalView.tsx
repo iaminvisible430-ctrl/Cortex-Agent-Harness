@@ -61,26 +61,26 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col px-6 py-7">
-      <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col space-y-5">
-        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
+    <div className="flex min-h-0 flex-1 flex-col px-3.5 py-4 sm:px-6 sm:py-7">
+      <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col space-y-3.5 sm:space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-slate-200 pb-3.5 sm:pb-4 dark:border-slate-800">
           <div>
-            <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
               Sandbox Terminal
             </h1>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
               Virtual POSIX shell &amp; Node/TypeScript VM bound directly to your session workspace ({fileCount} files).
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
               <FolderOpen className="h-3.5 w-3.5 text-[#7C68EE]" />
               /workspace{currentCwd === '/' ? '' : currentCwd}
             </span>
             <button
               type="button"
               onClick={onClearTerminal}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex min-h-[38px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Clear</span>
@@ -89,17 +89,17 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         </div>
 
         {/* Quick Command Strip */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 sm:flex-wrap">
           {QUICK_COMMANDS.map((cmd) => (
             <button
               key={cmd}
               type="button"
               onClick={() => void runCmd(cmd)}
               disabled={running}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 hover:border-[#8B7BF7] hover:text-[#5B47E0] cursor-pointer dark:border-slate-800 dark:bg-[#111827] dark:text-slate-300"
+              className="inline-flex min-h-[36px] sm:min-h-0 shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-700 hover:border-[#8B7BF7] hover:text-[#5B47E0] cursor-pointer dark:border-slate-800 dark:bg-[#111827] dark:text-slate-300"
             >
               <Play className="h-2.5 w-2.5 text-[#7C68EE]" />
-              <span className="max-w-[240px] truncate">{cmd}</span>
+              <span className="max-w-[200px] sm:max-w-[240px] truncate">{cmd}</span>
             </button>
           ))}
         </div>
@@ -166,7 +166,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               e.preventDefault();
               void runCmd(input);
             }}
-            className="flex items-center gap-2 border-t border-slate-800/80 bg-[#0F1526] px-4 py-3 font-mono text-xs"
+            className="flex items-center gap-2 border-t border-slate-800/80 bg-[#0F1526] px-3 sm:px-4 py-2.5 sm:py-3 font-mono text-xs"
           >
             <span className="shrink-0 text-[#A78BFA]">
               cortex:{currentCwd === '/' ? '~' : currentCwd}$
@@ -196,14 +196,14 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   }
                 }
               }}
-              placeholder={running ? 'Running...' : 'Enter workspace command...'}
+              placeholder={running ? 'Running...' : 'Enter command...'}
               disabled={running}
-              className="min-w-0 flex-1 bg-transparent text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className="min-w-0 flex-1 bg-transparent text-base sm:text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
             <button
               type="submit"
               disabled={running || !input.trim()}
-              className="inline-flex items-center gap-1 rounded-md bg-[#7C68EE] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#6B56E6] disabled:opacity-40 cursor-pointer"
+              className="inline-flex min-h-[38px] sm:min-h-0 shrink-0 items-center gap-1 rounded-md bg-[#7C68EE] px-3 sm:px-2.5 py-1.5 sm:py-1 text-xs sm:text-[11px] font-medium text-white hover:bg-[#6B56E6] disabled:opacity-40 cursor-pointer"
             >
               <span>Run</span>
               <CornerDownLeft className="h-3 w-3" />

@@ -167,43 +167,45 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-7">
-      <div className="mx-auto max-w-5xl space-y-8">
+    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-7">
+      <div className="mx-auto max-w-5xl space-y-6 sm:space-y-8">
         {/* Header & Google Sign-In Status */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5 dark:border-slate-800">
           <div>
-            <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
               MCP Hub &amp; Backend Apps
             </h1>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
               {connectedCount} of {mcpServers.length} MCP servers active — connect GitHub, Google Tools, Vercel Deployment, and external AI agents to your account.
             </p>
           </div>
 
           {authUser ? (
-            <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 dark:border-slate-800 dark:bg-[#111827]">
-              {authUser.photoURL ? (
-                <img
-                  src={authUser.photoURL}
-                  alt={authUser.displayName || 'Account'}
-                  className="h-7 w-7 rounded-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-[#ECE8FF] text-xs font-semibold text-[#6D5DF6]">
-                  {(authUser.displayName || authUser.email || 'U')[0]?.toUpperCase()}
-                </span>
-              )}
-              <div className="min-w-0 text-xs">
-                <div className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                  {authUser.displayName || 'Signed in'}
+            <div className="flex w-full sm:w-auto items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 dark:border-slate-800 dark:bg-[#111827]">
+              <div className="flex min-w-0 items-center gap-3">
+                {authUser.photoURL ? (
+                  <img
+                    src={authUser.photoURL}
+                    alt={authUser.displayName || 'Account'}
+                    className="h-7 w-7 shrink-0 rounded-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#ECE8FF] text-xs font-semibold text-[#6D5DF6]">
+                    {(authUser.displayName || authUser.email || 'U')[0]?.toUpperCase()}
+                  </span>
+                )}
+                <div className="min-w-0 text-xs">
+                  <div className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                    {authUser.displayName || 'Signed in'}
+                  </div>
+                  <div className="truncate text-[11px] text-slate-400">{authUser.email}</div>
                 </div>
-                <div className="truncate text-[11px] text-slate-400">{authUser.email}</div>
               </div>
               <button
                 type="button"
                 onClick={() => void onSignOut()}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+                className="inline-flex min-h-[38px] sm:min-h-0 shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
               >
                 <LogOut className="h-3 w-3" />
                 <span>Sign out</span>
@@ -214,7 +216,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
               type="button"
               disabled={authLoading}
               onClick={() => void onSignIn()}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
             >
               <LogIn className="h-3.5 w-3.5" />
               <span>{authLoading ? 'Signing in...' : 'Sign in with Google to Unlock MCPs'}</span>
@@ -223,7 +225,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
         </div>
 
         {/* Backend MCP Endpoint + Personal Auth Tokens (Gemini / GPT / Claude) */}
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 space-y-5 dark:border-slate-800 dark:bg-[#111827]">
+        <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="flex items-center gap-2">
@@ -236,12 +238,12 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 Let Gemini, ChatGPT, or Claude connect directly to this app via MCP to create and edit apps saved on your account.
               </p>
             </div>
-            <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
-              <span className="max-w-[260px] truncate">{mcpEndpoint}</span>
+            <div className="flex w-full sm:w-auto items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 sm:py-1.5 font-mono text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+              <span className="min-w-0 truncate sm:max-w-[260px]">{mcpEndpoint}</span>
               <button
                 type="button"
                 onClick={() => copyText('endpoint', mcpEndpoint)}
-                className="text-slate-500 hover:text-slate-900 cursor-pointer dark:hover:text-white"
+                className="shrink-0 text-slate-500 hover:text-slate-900 cursor-pointer dark:hover:text-white"
                 title="Copy MCP endpoint URL"
               >
                 {copiedId === 'endpoint' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
@@ -280,21 +282,21 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                       setMinting(false);
                     }
                   }}
-                  className="flex flex-wrap items-center gap-2"
+                  className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2"
                 >
                   <input
                     type="text"
                     value={tokenLabel}
                     onChange={(e) => setTokenLabel(e.target.value)}
                     placeholder="Token label (e.g. Claude Desktop)"
-                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                   />
                   <select
                     value={clientTarget}
                     onChange={(e) =>
                       setClientTarget(e.target.value as 'claude' | 'gemini' | 'gpt' | 'universal')
                     }
-                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-base sm:text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                   >
                     <option value="claude">Claude</option>
                     <option value="gemini">Gemini</option>
@@ -304,7 +306,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                   <button
                     type="submit"
                     disabled={minting}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE]"
+                    className="inline-flex min-h-[42px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg bg-[#111827] px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE]"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>{minting ? 'Creating...' : 'Create Token'}</span>
@@ -427,26 +429,26 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                   setSavingApp(false);
                 }
               }}
-              className="flex flex-wrap items-center gap-2"
+              className="flex w-full sm:w-auto flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2"
             >
               <input
                 type="text"
                 value={appName}
                 onChange={(e) => setAppName(e.target.value)}
                 placeholder="Save current workspace as app..."
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <input
                 type="text"
                 value={appDesc}
                 onChange={(e) => setAppDesc(e.target.value)}
                 placeholder="Short description"
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 sm:py-1.5 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <button
                 type="submit"
                 disabled={savingApp || !appName.trim() || Object.keys(session.files).length === 0}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer dark:bg-[#7C68EE]"
+                className="inline-flex min-h-[42px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40 cursor-pointer dark:bg-[#7C68EE]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{savingApp ? 'Saving...' : 'Save App'}</span>
@@ -511,14 +513,14 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
               Integrated MCP Servers ({mcpServers.length})
             </h2>
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <div className="relative w-full sm:w-auto">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-slate-400" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search servers or tools..."
-                className="rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full sm:w-56 rounded-lg border border-slate-200 bg-white py-2 sm:py-1.5 pl-8 pr-3 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
             </div>
           </div>

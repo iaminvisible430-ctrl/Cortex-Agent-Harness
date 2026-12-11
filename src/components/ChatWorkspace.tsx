@@ -18,6 +18,7 @@ import {
   Lightbulb,
   Link2,
   ListTodo,
+  Menu,
   MoreHorizontal,
   Paperclip,
   RefreshCw,
@@ -63,6 +64,7 @@ interface ChatWorkspaceProps {
   pendingApproval: PendingApprovalItem | null;
   errorMessage: string | null;
   connectedMcpCount: number;
+  onOpenMobileMenu?: () => void;
   onUpdatePreset: (presetId: AgentPresetId) => Promise<void>;
   onUpdatePermission: (permission: PermissionPreset) => Promise<void>;
   onToggleTool: (toolName: string) => Promise<void>;
@@ -145,7 +147,7 @@ function ToolCallCard({
       </button>
 
       {toolCall.status === 'pending_approval' && approvalId && onApprove && (
-        <div className="flex items-center justify-between gap-3 border-t border-amber-200 bg-amber-50/80 px-3.5 py-2 dark:border-amber-900/50 dark:bg-amber-950/30">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-amber-200 bg-amber-50/80 px-3.5 py-2.5 dark:border-amber-900/50 dark:bg-amber-950/30">
           <span className="text-xs font-medium text-amber-900 dark:text-amber-200">
             Write policy paused execution for confirmation
           </span>
@@ -153,14 +155,14 @@ function ToolCallCard({
             <button
               type="button"
               onClick={() => void onApprove(approvalId, false)}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="min-h-[38px] sm:min-h-0 rounded-lg border border-slate-300 bg-white px-3 sm:px-2.5 py-1.5 sm:py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
               Deny
             </button>
             <button
               type="button"
               onClick={() => void onApprove(approvalId, true)}
-              className="rounded-lg bg-[#111827] px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+              className="min-h-[38px] sm:min-h-0 rounded-lg bg-[#111827] px-3 sm:px-2.5 py-1.5 sm:py-1 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
             >
               Approve
             </button>
@@ -236,6 +238,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   pendingApproval,
   errorMessage,
   connectedMcpCount,
+  onOpenMobileMenu,
   onUpdatePreset,
   onUpdatePermission,
   onToggleTool,
@@ -348,7 +351,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       <div className="cortex-glow-border">
         <form
           onSubmit={handleSubmit}
-          className="rounded-[15px] bg-white p-3.5 dark:bg-[#111827]"
+          className="rounded-[15px] bg-white p-3 sm:p-3.5 dark:bg-[#111827]"
         >
           <textarea
             rows={compact ? 2 : 3}
@@ -361,7 +364,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               }
             }}
             placeholder="Ask me anything..."
-            className="w-full resize-none bg-transparent px-1 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
+            className="w-full resize-none bg-transparent px-1 text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
           />
 
           <div className="mt-2 flex items-center justify-between gap-2 pt-1">
@@ -369,33 +372,34 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setDeeperResearch((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={`inline-flex min-h-[38px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                   deeperResearch
                     ? 'border-[#C4B5FD] bg-[#F3F0FF] text-[#6D5DF6] dark:border-[#7C68EE] dark:bg-[#1E1938] dark:text-[#C4B5FD]'
                     : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
                 }`}
                 title="Enable multi-step research with Google Search, URL Context, and Workspace grounding"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Deeper Research</span>
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Deeper Research</span>
+                <span className="sm:hidden">Research</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                className="flex h-[38px] w-[38px] sm:h-auto sm:w-auto items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
                 title="Upload file to workspace"
               >
-                <ImageIcon className="h-3.5 w-3.5" />
+                <ImageIcon className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               </button>
 
               <button
                 type="button"
                 onClick={() => onNavigateTab('library')}
-                className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                className="flex h-[38px] w-[38px] sm:h-auto sm:w-auto items-center justify-center rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
                 title={`Manage AI Memory (${globalMemoryCount + sessionMemoryCount} active)`}
               >
-                <Lightbulb className="h-3.5 w-3.5" />
+                <Lightbulb className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
               </button>
             </div>
 
@@ -403,7 +407,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('terminal')}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
+                className="hidden sm:inline-flex rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
                 title="Open sandbox terminal"
               >
                 <Terminal className="h-4 w-4" />
@@ -412,7 +416,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigateTab('explore')}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
+                className="hidden sm:inline-flex rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
                 title="Harness plugins & tools"
               >
                 <Settings className="h-4 w-4" />
@@ -421,7 +425,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => void onToggleTool('google_search')}
-                className={`rounded-lg p-1.5 transition-colors cursor-pointer ${
+                className={`flex h-[38px] w-[38px] sm:h-auto sm:w-auto items-center justify-center rounded-lg p-1.5 transition-colors cursor-pointer ${
                   googleSearchDisabled
                     ? 'text-slate-300 dark:text-slate-600'
                     : 'text-[#6D5DF6] hover:bg-slate-100 dark:text-[#A78BFA] dark:hover:bg-slate-800'
@@ -439,7 +443,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={() => void onCancelRun()}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 cursor-pointer"
+                  className="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full bg-rose-600 text-white hover:bg-rose-500 cursor-pointer"
                   title="Stop execution"
                 >
                   <Square className="h-3.5 w-3.5" />
@@ -448,7 +452,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 <button
                   type="submit"
                   disabled={!prompt.trim()}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#A78BFA] to-[#7C68EE] text-white shadow-xs transition-opacity hover:opacity-95 disabled:opacity-40 cursor-pointer"
+                  className="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#A78BFA] to-[#7C68EE] text-white shadow-xs transition-opacity hover:opacity-95 disabled:opacity-40 cursor-pointer"
                   title="Send message"
                 >
                   <ArrowUp className="h-4 w-4" />
@@ -460,12 +464,12 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       </div>
 
       {/* Saved prompts + Attach file bar */}
-      <div className="relative mt-2.5 flex items-center justify-between px-1 text-xs text-slate-500 dark:text-slate-400">
+      <div className="relative mt-2.5 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-500 dark:text-slate-400">
         <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => setPromptsMenuOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 font-medium text-slate-600 hover:text-slate-900 cursor-pointer dark:text-slate-300 dark:hover:text-white"
+            className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 font-medium text-slate-600 hover:text-slate-900 cursor-pointer dark:text-slate-300 dark:hover:text-white"
           >
             <Bookmark className="h-3.5 w-3.5 text-[#8B7BF7]" />
             <span>Saved prompts</span>
@@ -485,16 +489,16 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           {attachedNotice && (
-            <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+            <span className="max-w-[160px] truncate text-[11px] text-emerald-600 dark:text-emerald-400">
               {attachedNotice}
             </span>
           )}
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+            className="inline-flex min-h-[36px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
           >
             <Paperclip className="h-3.5 w-3.5" />
             <span>Attach file</span>
@@ -502,7 +506,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
         </div>
 
         {promptsMenuOpen && (
-          <div className="absolute left-0 top-8 z-30 w-80 rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
+          <div className="absolute left-0 top-9 z-30 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
             <div className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-slate-500">
               <span>Saved Prompts</span>
               <button
@@ -552,21 +556,34 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-white dark:bg-[#0B0F17]">
       {/* Top Bar */}
-      <div className="relative flex h-14 shrink-0 items-center justify-between border-b border-slate-100 px-5 dark:border-slate-800/80">
-        <div className="relative flex items-center gap-3">
+      <div className="relative flex h-13 sm:h-14 shrink-0 items-center justify-between border-b border-slate-100 px-2.5 sm:px-5 pt-safe dark:border-slate-800/80">
+        <div className="relative flex min-w-0 items-center gap-1.5 sm:gap-3">
+          {onOpenMobileMenu && (
+            <button
+              type="button"
+              onClick={onOpenMobileMenu}
+              aria-label="Open navigation drawer"
+              className="flex md:hidden h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-600 hover:bg-slate-100 cursor-pointer dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setPresetMenuOpen((v) => !v)}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-200/80 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-900 hover:bg-slate-50 cursor-pointer dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
+            className="inline-flex min-h-[40px] sm:min-h-0 min-w-0 items-center gap-1.5 sm:gap-2 rounded-xl border border-slate-200/80 bg-white px-2.5 py-1.5 text-sm font-medium text-slate-900 hover:bg-slate-50 cursor-pointer dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100"
           >
             <CortexLogoMark size={20} />
-            <span>Cortex</span>
-            <span className="text-xs text-slate-400">· {activePreset?.name}</span>
-            <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            <span className="shrink-0">Cortex</span>
+            <span className="max-w-[96px] sm:max-w-none truncate text-xs text-slate-400">
+              · {activePreset?.name}
+            </span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           </button>
 
           {presetMenuOpen && (
-            <div className="absolute left-0 top-11 z-30 w-72 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
+            <div className="absolute left-0 top-12 z-30 w-[min(18rem,calc(100vw-1.5rem))] rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
               {presets.map((p) => {
                 const selected = p.id === session.presetId;
                 return (
@@ -577,7 +594,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       setPresetMenuOpen(false);
                       void onUpdatePreset(p.id);
                     }}
-                    className={`flex w-full items-start justify-between rounded-lg px-3 py-2 text-left text-xs cursor-pointer ${
+                    className={`flex min-h-[44px] sm:min-h-0 w-full items-start justify-between rounded-lg px-3 py-2 text-left text-xs cursor-pointer ${
                       selected
                         ? 'bg-[#F3F0FF] text-[#5B47E0] dark:bg-slate-800 dark:text-white'
                         : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800/60'
@@ -597,18 +614,18 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           )}
         </div>
 
-        <div className="relative flex items-center gap-2">
+        <div className="relative flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             onClick={() => setMoreMenuOpen((v) => !v)}
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
+            className="flex h-10 w-10 sm:h-auto sm:w-auto items-center justify-center rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
             title="Permission policy & session options"
           >
             <MoreHorizontal className="h-4 w-4" />
           </button>
 
           {moreMenuOpen && (
-            <div className="absolute right-40 top-11 z-30 w-64 rounded-xl border border-slate-200 bg-white p-3 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
+            <div className="absolute right-0 sm:right-28 top-12 z-30 w-[min(17rem,calc(100vw-1.5rem))] rounded-xl border border-slate-200 bg-white p-3 shadow-lg dark:border-slate-800 dark:bg-[#111827]">
               <div className="text-[11px] font-semibold text-slate-500">Tool Permission Policy</div>
               <div className="mt-2 space-y-1">
                 {(
@@ -625,7 +642,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       setMoreMenuOpen(false);
                       void onUpdatePermission(opt.id);
                     }}
-                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer ${
+                    className={`flex min-h-[40px] sm:min-h-0 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs cursor-pointer ${
                       session.permissionPreset === opt.id
                         ? 'bg-[#F3F0FF] font-medium text-[#5B47E0] dark:bg-slate-800 dark:text-white'
                         : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800/50'
@@ -636,6 +653,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   </button>
                 ))}
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleExportChat();
+                }}
+                className="mt-2.5 flex sm:hidden min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-200"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export chat</span>
+              </button>
               {session.messages.length > 0 && (
                 <button
                   type="button"
@@ -643,7 +671,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     setMoreMenuOpen(false);
                     onClearChat();
                   }}
-                  className="mt-3 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer dark:border-slate-700 dark:hover:bg-rose-950/30"
+                  className="mt-2.5 min-h-[40px] sm:min-h-0 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 cursor-pointer dark:border-slate-700 dark:hover:bg-rose-950/30"
                 >
                   Clear conversation
                 </button>
@@ -654,7 +682,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => void handleCopyLink()}
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
+            className="hidden sm:inline-flex rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
             title="Copy app URL"
           >
             {copiedLink ? <Check className="h-4 w-4 text-emerald-600" /> : <Link2 className="h-4 w-4" />}
@@ -672,9 +700,9 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => setInspectorOpen((v) => !v)}
-            className="rounded-xl bg-[#111827] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+            className="min-h-[40px] sm:min-h-0 rounded-xl bg-[#111827] px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
           >
-            {inspectorOpen ? 'Close panel' : 'Inspector'}
+            {inspectorOpen ? 'Close' : 'Inspector'}
           </button>
         </div>
       </div>
@@ -716,19 +744,19 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
           )}
 
           {session.messages.length === 0 && !isRunning ? (
-            <div className="flex flex-1 flex-col justify-between overflow-y-auto px-6 py-8">
+            <div className="flex flex-1 flex-col justify-between overflow-y-auto px-4 py-5 sm:px-6 sm:py-8">
               <motion.div
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.28 }}
-                className="my-auto flex flex-col items-center space-y-6"
+                className="my-auto flex flex-col items-center space-y-5 sm:space-y-6"
               >
                 <div className="flex flex-col items-center text-center">
                   <CortexOrb />
-                  <p className="cortex-text-glow mt-4 font-display text-xl font-medium text-[#8B7BF7]">
+                  <p className="cortex-text-glow mt-3.5 sm:mt-4 font-display text-lg sm:text-xl font-medium text-[#8B7BF7]">
                     {userName ? `Hello, ${userName}` : 'Cortex Agent Harness'}
                   </p>
-                  <h1 className="mt-1 font-display text-3xl font-semibold tracking-tight text-slate-900 text-balance dark:text-white">
+                  <h1 className="mt-1 font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 text-balance dark:text-white">
                     How can I assist you today?
                   </h1>
                 </div>
@@ -736,14 +764,14 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 {renderComposer(false)}
 
                 {/* 3 Functional Workspace Cards */}
-                <div className="grid w-full max-w-[680px] grid-cols-1 gap-3 pt-2 sm:grid-cols-3">
+                <div className="grid w-full max-w-[680px] grid-cols-1 gap-2.5 sm:gap-3 pt-1 sm:pt-2 sm:grid-cols-3">
                   <button
                     type="button"
                     onClick={() => onNavigateTab('mcp')}
-                    className="rounded-2xl border border-slate-200/80 bg-white p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
+                    className="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
                   >
                     <Server className="h-4 w-4 text-[#7C68EE]" />
-                    <div className="mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="mt-2.5 sm:mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
                       MCP Hub &amp; Apps
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -754,10 +782,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onNavigateTab('terminal')}
-                    className="rounded-2xl border border-slate-200/80 bg-white p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
+                    className="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
                   >
                     <Terminal className="h-4 w-4 text-[#7C68EE]" />
-                    <div className="mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="mt-2.5 sm:mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Sandbox Terminal
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -768,10 +796,10 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onNavigateTab('library')}
-                    className="rounded-2xl border border-slate-200/80 bg-white p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
+                    className="rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-4 text-left transition-all hover:-translate-y-0.5 hover:border-[#C4B5FD] cursor-pointer dark:border-slate-800 dark:bg-[#111827]"
                   >
                     <Brain className="h-4 w-4 text-[#7C68EE]" />
-                    <div className="mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="mt-2.5 sm:mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
                       AI Memory
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -781,21 +809,21 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               </motion.div>
 
-              <div className="relative flex items-center justify-between pt-6 text-xs text-slate-400">
-                <span className="tabular-nums">
+              <div className="relative flex items-center justify-between gap-2 pt-5 text-xs text-slate-400">
+                <span className="truncate tabular-nums">
                   {globalMemoryCount} memories · {filePaths.length} files · {connectedMcpCount}/16 MCPs · {session.plugins.length} plugins
                 </span>
                 <button
                   type="button"
                   onClick={() => setHelpOpen((v) => !v)}
-                  className="rounded-full border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 cursor-pointer dark:border-slate-800 dark:text-slate-400"
+                  className="flex h-9 w-9 sm:h-auto sm:w-auto shrink-0 items-center justify-center rounded-full border border-slate-200 p-1.5 text-slate-500 hover:bg-slate-50 cursor-pointer dark:border-slate-800 dark:text-slate-400"
                   title="Shortcuts & Deployment info"
                 >
                   <HelpCircle className="h-4 w-4" />
                 </button>
 
                 {helpOpen && (
-                  <div className="absolute right-0 bottom-10 z-30 w-72 rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 shadow-lg dark:border-slate-800 dark:bg-[#111827] dark:text-slate-300">
+                  <div className="absolute right-0 bottom-11 z-30 w-[min(18rem,calc(100vw-2rem))] rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 shadow-lg dark:border-slate-800 dark:bg-[#111827] dark:text-slate-300">
                     <div className="font-semibold text-slate-900 dark:text-white">Cortex Harness</div>
                     <p className="mt-1.5 leading-relaxed">
                       Press <kbd className="rounded border px-1 font-mono text-[10px]">⌘K</kbd> to search chats.
@@ -807,8 +835,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
             </div>
           ) : (
             <>
-              <div className="flex-1 overflow-y-auto px-6 py-6">
-                <div className="mx-auto max-w-[680px] space-y-6">
+              <div className="flex-1 overflow-y-auto px-3.5 py-4 sm:px-6 sm:py-6">
+                <div className="mx-auto max-w-[680px] space-y-5 sm:space-y-6">
                   {session.messages.map((msg) => {
                     const fallbackParsed =
                       msg.role === 'assistant' && !msg.thinking
@@ -921,17 +949,17 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                 </div>
               </div>
 
-              <div className="border-t border-slate-100 px-6 py-4 dark:border-slate-800">
+              <div className="border-t border-slate-100 px-3 py-2.5 sm:px-6 sm:py-4 dark:border-slate-800">
                 {renderComposer(true)}
               </div>
             </>
           )}
         </div>
 
-        {/* Right Side Inspector Drawer */}
+        {/* Right Side Inspector Drawer (Full-screen overlay on mobile, side drawer on md+) */}
         {inspectorOpen && (
-          <aside className="flex w-80 lg:w-96 shrink-0 flex-col border-l border-slate-200 bg-[#FAFAFC] dark:border-slate-800 dark:bg-[#0F1420]">
-            <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">
+          <aside className="fixed inset-0 z-40 flex flex-col bg-[#FAFAFC] pt-safe pb-safe md:static md:z-auto md:w-80 lg:w-96 md:shrink-0 md:border-l md:border-slate-200 dark:bg-[#0F1420] dark:md:border-slate-800">
+            <div className="flex h-13 sm:h-auto items-center justify-between border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">
               <div className="flex items-center gap-1 rounded-lg bg-slate-200/60 p-0.5 dark:bg-slate-800">
                 {(
                   [
@@ -946,7 +974,7 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                       key={t.id}
                       type="button"
                       onClick={() => setInspectorTab(t.id)}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                      className={`inline-flex min-h-[36px] sm:min-h-0 items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer ${
                         inspectorTab === t.id
                           ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
                           : 'text-slate-600 dark:text-slate-400'
@@ -961,7 +989,8 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setInspectorOpen(false)}
-                className="rounded p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                aria-label="Close inspector"
+                className="flex h-10 w-10 sm:h-auto sm:w-auto items-center justify-center rounded-lg p-1 text-slate-500 hover:text-slate-700 cursor-pointer dark:text-slate-400"
               >
                 <X className="h-4 w-4" />
               </button>

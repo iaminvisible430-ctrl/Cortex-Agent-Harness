@@ -24,13 +24,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ session }) => {
   }, []);
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-7">
-      <div className="mx-auto max-w-5xl space-y-8">
+    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-7">
+      <div className="mx-auto max-w-5xl space-y-6 sm:space-y-8">
         <div className="border-b border-slate-200 pb-5 dark:border-slate-800">
-          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
             Context Assembly & Execution History
           </h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
             Inspect the exact prompt sections injected into the model, chronological tool trajectory, and deployment health.
           </p>
         </div>

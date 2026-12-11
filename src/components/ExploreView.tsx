@@ -142,14 +142,14 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-7">
-      <div className="mx-auto max-w-5xl space-y-8">
+    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-7">
+      <div className="mx-auto max-w-5xl space-y-6 sm:space-y-8">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5 dark:border-slate-800">
           <div>
-            <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
               Explore Plugins & Tool Runtime
             </h1>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
               Inspect active Cordis plugins, manage {catalogTools.length} mounted tools, switch presets, and verify live tool execution.
             </p>
           </div>
@@ -157,7 +157,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             type="button"
             onClick={() => void handleRunVerification()}
             disabled={verifying}
-            className="inline-flex items-center gap-2 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+            className="inline-flex min-h-[42px] sm:min-h-0 w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
           >
             <Play className="h-3.5 w-3.5" />
             <span>
@@ -246,21 +246,21 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
               Tool Catalog ({filteredTools.length}/{catalogTools.length})
             </h2>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+              <div className="relative flex-1 sm:flex-none">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-slate-400" />
                 <input
                   type="text"
                   value={toolSearch}
                   onChange={(e) => setToolSearch(e.target.value)}
                   placeholder="Filter tools..."
-                  className="rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="w-full sm:w-48 rounded-lg border border-slate-200 bg-white py-2 sm:py-1.5 pl-8 pr-3 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
               </div>
               <select
                 value={categoryFilter}
                 onChange={(e) => setCategoryFilter(e.target.value)}
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-slate-700 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
                 {categories.map((cat) => (
                   <option key={cat} value={cat}>
@@ -394,16 +394,16 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Plugin display name"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
                   type="text"
                   required
                   value={toolName}
                   onChange={(e) => setToolName(e.target.value)}
                   placeholder="tool_name"
-                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
                 <input
                   type="text"
@@ -411,7 +411,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                   value={parameterName}
                   onChange={(e) => setParameterName(e.target.value)}
                   placeholder="param_name"
-                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
               </div>
               <input
@@ -420,27 +420,27 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                 value={toolDescription}
                 onChange={(e) => setToolDescription(e.target.value)}
                 placeholder="Tool description for the AI model"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <input
                 type="text"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Plugin notes (optional)"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
               />
               <textarea
                 rows={6}
                 value={handlerCode}
                 onChange={(e) => setHandlerCode(e.target.value)}
                 spellCheck={false}
-                className="w-full rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700"
+                className="w-full rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-sm sm:text-xs text-slate-100 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700"
               />
               {mountError && <p className="text-xs text-rose-600">{mountError}</p>}
               <button
                 type="submit"
                 disabled={mounting}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+                className="inline-flex min-h-[44px] sm:min-h-0 w-full items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>{mounting ? 'Mounting...' : 'Mount Plugin'}</span>
