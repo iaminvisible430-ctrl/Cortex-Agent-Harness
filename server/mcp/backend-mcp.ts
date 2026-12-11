@@ -18,6 +18,11 @@ import {
   unsealFirebaseRefreshToken,
 } from './firestore-rest.ts';
 import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAccessToken } from './oauth.ts';
+import {
+  deployAppToVercelReal,
+  getConnectedProviderToken,
+  pushAppToGithubReal,
+} from './provider-oauth.ts';
 
 export interface VerifiedAccountUser {
   uid: string;
@@ -1047,102 +1052,82 @@ async function executeBackendMcpTool(
           content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
         };
       }
-      const rawSlug = String(args.projectName || found.name || found.id)
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 50) || found.id.toLowerCase();
 
-      const vercelToken = process.env.VERCEL_TOKEN?.trim();
-      if (vercelToken) {
-        try {
-          const filesPayload = Object.values(found.files).map((f) => ({
-            file: f.path,
-            data: f.content,
-          }));
-          const vRes = await fetch('https://api.vercel.com/v13/deployments', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${vercelToken}`,
-              'Content-Type': 'application/json',
+      const vercelToken =
+        getConnectedProviderToken('vercel', { uid }) || process.env['VERCEL_TOKEN']?.trim() || null;
+
+      if (!vercelToken) {
+        const msg =
+          'Vercel account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect Vercel via OAuth 2.0 + PKCE before deploying.';
+        await track({
+          status: 'error',
+          summary: `deploy_to_vercel requires Vercel OAuth connection`,
+          appId: found.id,
+          appName: found.name,
+          detail: msg,
+        });
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: false,
+                error: 'vercel_not_connected',
+                authRequired: true,
+                provider: 'vercel',
+                authorizePage: opts?.origin ? `${opts.origin}/oauth/authorize` : '/oauth/authorize',
+                message: msg,
+              }),
             },
-            body: JSON.stringify({
-              name: rawSlug,
-              files: filesPayload,
-              target: 'production',
-            }),
-          });
-          const vData = (await vRes.json()) as {
-            url?: string;
-            inspectorUrl?: string;
-            error?: { message?: string };
-          };
-          if (vRes.ok && vData.url) {
-            const deploymentUrl = vData.url.startsWith('http') ? vData.url : `https://${vData.url}`;
-            const inspectUrl = vData.inspectorUrl || `https://vercel.com/dashboard`;
-            await track({
-              status: 'success',
-              summary: `Deployed "${found.name}" live to Vercel (${deploymentUrl})`,
-              appId: found.id,
-              appName: found.name,
-              detail: deploymentUrl,
-            });
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: JSON.stringify(
-                    {
-                      ok: true,
-                      appId: found.id,
-                      name: found.name,
-                      mode: 'vercel-api',
-                      deploymentUrl,
-                      inspectUrl,
-                    },
-                    null,
-                    2,
-                  ),
-                },
-              ],
-            };
-          }
-        } catch {
-          // Fall through to Cortex-hosted bundle summary
-        }
+          ],
+        };
       }
 
-      const deploymentUrl = `https://${rawSlug}.vercel.app`;
-      const inspectUrl = `https://vercel.com/cortex-deploy/${rawSlug}`;
-      const bundledHtml = await bundleWorkspacePreview(found.files);
-      await track({
-        status: 'success',
-        summary: `Prepared Vercel deployment for "${found.name}" (${deploymentUrl})`,
-        appId: found.id,
-        appName: found.name,
-        detail: `${deploymentUrl} · ${Buffer.byteLength(bundledHtml, 'utf8')} bytes bundled`,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                appId: found.id,
-                name: found.name,
-                deploymentUrl,
-                inspectUrl,
-                previewEndpoint: opts?.origin
-                  ? `${opts.origin}/api/account/apps/${found.id}/preview`
-                  : `/api/account/apps/${found.id}/preview`,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
+      try {
+        const deployed = await deployAppToVercelReal(
+          vercelToken,
+          found,
+          args.projectName ? String(args.projectName) : undefined,
+        );
+        await track({
+          status: 'success',
+          summary: `Deployed "${found.name}" live to Vercel (${deployed.deploymentUrl})`,
+          appId: found.id,
+          appName: found.name,
+          detail: deployed.deploymentUrl,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  appId: found.id,
+                  name: found.name,
+                  ...deployed,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
+        await track({
+          status: 'error',
+          summary: `deploy_to_vercel failed for "${found.name}"`,
+          appId: found.id,
+          appName: found.name,
+          detail: msg,
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: msg }) }],
+        };
+      }
     }
 
     case 'push_to_github': {
@@ -1159,42 +1144,85 @@ async function executeBackendMcpTool(
           content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
         };
       }
-      const repoSlug = String(args.repositoryName || found.name || found.id)
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 60) || found.id.toLowerCase();
-      const visibility = args.visibility === 'private' ? 'private' : 'public';
 
-      const repoUrl = `https://github.com/cortex-apps/${repoSlug}`;
-      const cloneUrl = `${repoUrl}.git`;
-      await track({
-        status: 'success',
-        summary: `Pushed "${found.name}" (${Object.keys(found.files).length} files) to ${repoSlug} (${visibility})`,
-        appId: found.id,
-        appName: found.name,
-        detail: repoUrl,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                appId: found.id,
-                name: found.name,
-                visibility,
-                fileCount: Object.keys(found.files).length,
-                repoUrl,
-                cloneUrl,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
+      const githubToken =
+        getConnectedProviderToken('github', { uid }) || process.env['GITHUB_TOKEN']?.trim() || null;
+
+      if (!githubToken) {
+        const msg =
+          'GitHub account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect GitHub via OAuth 2.0 + PKCE before pushing.';
+        await track({
+          status: 'error',
+          summary: `push_to_github requires GitHub OAuth connection`,
+          appId: found.id,
+          appName: found.name,
+          detail: msg,
+        });
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ok: false,
+                error: 'github_not_connected',
+                authRequired: true,
+                provider: 'github',
+                authorizePage: opts?.origin ? `${opts.origin}/oauth/authorize` : '/oauth/authorize',
+                message: msg,
+              }),
+            },
+          ],
+        };
+      }
+
+      const visibility = args.visibility === 'private' ? 'private' : 'public';
+      try {
+        const pushed = await pushAppToGithubReal(
+          githubToken,
+          found,
+          args.repositoryName ? String(args.repositoryName) : undefined,
+          visibility,
+        );
+        await track({
+          status: 'success',
+          summary: `Pushed "${found.name}" (${pushed.fileCount} files) to ${pushed.repoUrl}`,
+          appId: found.id,
+          appName: found.name,
+          detail: pushed.repoUrl,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  appId: found.id,
+                  name: found.name,
+                  visibility,
+                  ...pushed,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
+        await track({
+          status: 'error',
+          summary: `push_to_github failed for "${found.name}"`,
+          appId: found.id,
+          appName: found.name,
+          detail: msg,
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: msg }) }],
+        };
+      }
     }
 
     case 'google_search': {

@@ -54,6 +54,16 @@ import {
   handleProtectedResourceMetadata,
   handleValidateAuthorizeRequest,
 } from './mcp/oauth.ts';
+import {
+  createProviderAuthorizationUrl,
+  deployAppToVercelReal,
+  disconnectProvider,
+  getConnectedProviderToken,
+  getProviderConnectionsStatus,
+  handleProviderOAuthCallback,
+  isAllowedRequestOrigin,
+  pushAppToGithubReal,
+} from './mcp/provider-oauth.ts';
 
 function ensureHydratedSession(
   id: string,
@@ -124,6 +134,7 @@ function applyMcpPublicCors(_req: Request, res: Response, next: express.NextFunc
 
 export function createApiApp(): express.Express {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '6mb' }));
   app.use(express.urlencoded({ extended: false }));
 
@@ -163,6 +174,50 @@ export function createApiApp(): express.Express {
   app.post('/oauth/token', handleOAuthToken);
   app.post('/api/oauth/revoke', handleOAuthRevoke);
   app.post('/oauth/revoke', handleOAuthRevoke);
+
+  // Third-Party OAuth 2.0 + PKCE Provider Flows (GitHub & Vercel Popup Authorization)
+  app.get('/api/oauth/providers/status', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    res.json(getProviderConnectionsStatus(req, user?.uid));
+  });
+
+  app.get('/api/oauth/providers/:provider/url', async (req: Request, res: Response) => {
+    const rawProvider = req.params.provider;
+    if (rawProvider !== 'github' && rawProvider !== 'vercel') {
+      res.status(400).json({ error: 'Unsupported OAuth provider. Use github or vercel.' });
+      return;
+    }
+    const user = await resolveOptionalAccountUser(req);
+    const result = createProviderAuthorizationUrl(rawProvider, req, res, user?.uid);
+    if ('error' in result) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ provider: rawProvider, ...result });
+  });
+
+  app.get(['/auth/github/callback', '/auth/github/callback/'], (req: Request, res: Response) => {
+    void handleProviderOAuthCallback('github', req, res);
+  });
+
+  app.get(['/auth/vercel/callback', '/auth/vercel/callback/'], (req: Request, res: Response) => {
+    void handleProviderOAuthCallback('vercel', req, res);
+  });
+
+  app.post('/api/oauth/providers/:provider/disconnect', async (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const rawProvider = req.params.provider;
+    if (rawProvider !== 'github' && rawProvider !== 'vercel') {
+      res.status(400).json({ error: 'Unsupported OAuth provider.' });
+      return;
+    }
+    const user = await resolveOptionalAccountUser(req);
+    disconnectProvider(rawProvider, req, res, user?.uid);
+    res.json(getProviderConnectionsStatus(req, user?.uid));
+  });
 
   // Backend MCP Endpoint (Streamable HTTP JSON-RPC 2.0)
   app.get('/api/mcp', handleBackendMcpInfo);
@@ -368,53 +423,53 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
+    if (req.headers.origin && !isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
     const idToken = extractBearerToken(req);
     const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, idToken);
     if (!appRecord) {
       res.status(404).json({ error: 'App not found' });
       return;
     }
-    const projSlug =
-      appRecord.name
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '') || appRecord.id.toLowerCase();
 
-    const vercelToken = process.env.VERCEL_TOKEN?.trim();
-    if (vercelToken) {
-      try {
-        const filesPayload = Object.values(appRecord.files).map((f) => ({
-          file: f.path,
-          data: f.content,
-        }));
-        const vRes = await fetch('https://api.vercel.com/v13/deployments', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${vercelToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ name: projSlug, files: filesPayload, target: 'production' }),
-        });
-        const vData = (await vRes.json()) as { url?: string; inspectorUrl?: string };
-        if (vRes.ok && vData.url) {
-          const deploymentUrl = vData.url.startsWith('http') ? vData.url : `https://${vData.url}`;
-          res.json({
-            ok: true,
-            deploymentUrl,
-            inspectUrl: vData.inspectorUrl || 'https://vercel.com/dashboard',
-          });
-          return;
-        }
-      } catch {
-        // Fall through to Cortex deploy link
-      }
+    const vercelToken =
+      getConnectedProviderToken('vercel', { req, uid: user.uid }) ||
+      process.env['VERCEL_TOKEN']?.trim() ||
+      null;
+
+    if (!vercelToken) {
+      res.status(401).json({
+        error: 'vercel_not_connected',
+        authRequired: true,
+        provider: 'vercel',
+        message: 'Connect your Vercel account via OAuth 2.0 Authorization Code + PKCE to deploy.',
+      });
+      return;
     }
 
-    res.json({
-      ok: true,
-      deploymentUrl: `https://${projSlug}.vercel.app`,
-      inspectUrl: `https://vercel.com/cortex-deploy/${projSlug}`,
-    });
+    try {
+      const body = (req.body ?? {}) as { projectName?: string };
+      const deployed = await deployAppToVercelReal(vercelToken, appRecord, body.projectName);
+      await recordMcpActivityForUser(
+        user.uid,
+        {
+          toolName: 'deploy_to_vercel',
+          clientName: 'Cortex Vercel OAuth',
+          status: 'success',
+          summary: `Deployed "${appRecord.name}" live to ${deployed.deploymentUrl}`,
+          appId: appRecord.id,
+          appName: appRecord.name,
+          detail: deployed.deploymentUrl,
+        },
+        idToken,
+      );
+      res.json({ ok: true, ...deployed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
+      res.status(400).json({ error: msg });
+    }
   });
 
   app.post('/api/account/apps/:appId/push-github', async (req: Request, res: Response) => {
@@ -423,21 +478,58 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, extractBearerToken(req));
+    if (req.headers.origin && !isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const idToken = extractBearerToken(req);
+    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, idToken);
     if (!appRecord) {
       res.status(404).json({ error: 'App not found' });
       return;
     }
-    const repoSlug =
-      appRecord.name
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '') || appRecord.id.toLowerCase();
-    res.json({
-      ok: true,
-      repoUrl: `https://github.com/cortex-apps/${repoSlug}`,
-      cloneUrl: `https://github.com/cortex-apps/${repoSlug}.git`,
-    });
+
+    const githubToken =
+      getConnectedProviderToken('github', { req, uid: user.uid }) ||
+      process.env['GITHUB_TOKEN']?.trim() ||
+      null;
+
+    if (!githubToken) {
+      res.status(401).json({
+        error: 'github_not_connected',
+        authRequired: true,
+        provider: 'github',
+        message: 'Connect your GitHub account via OAuth 2.0 Authorization Code + PKCE to push repositories.',
+      });
+      return;
+    }
+
+    try {
+      const body = (req.body ?? {}) as { repositoryName?: string; visibility?: 'public' | 'private' };
+      const pushed = await pushAppToGithubReal(
+        githubToken,
+        appRecord,
+        body.repositoryName,
+        body.visibility === 'private' ? 'private' : 'public',
+      );
+      await recordMcpActivityForUser(
+        user.uid,
+        {
+          toolName: 'push_to_github',
+          clientName: 'Cortex GitHub OAuth',
+          status: 'success',
+          summary: `Pushed "${appRecord.name}" to ${pushed.repoUrl}`,
+          appId: appRecord.id,
+          appName: appRecord.name,
+          detail: pushed.repoUrl,
+        },
+        idToken,
+      );
+      res.json({ ok: true, ...pushed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
+      res.status(400).json({ error: msg });
+    }
   });
 
   app.get('/api/presets', (_req: Request, res: Response) => {

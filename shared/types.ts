@@ -109,6 +109,33 @@ export interface McpActivity {
   updatedAt: number;
 }
 
+export type OAuthProviderId = 'github' | 'vercel';
+
+export interface ProviderAccountInfo {
+  id: string;
+  username: string;
+  name: string;
+  email?: string;
+  avatarUrl?: string;
+  profileUrl?: string;
+  connectedAt: number;
+}
+
+export interface ProviderOAuthStatus {
+  provider: OAuthProviderId;
+  configured: boolean;
+  connected: boolean;
+  callbackUrl: string;
+  pkceSupported: boolean;
+  scopes: string[];
+  account: ProviderAccountInfo | null;
+}
+
+export interface ProviderConnectionsStatus {
+  github: ProviderOAuthStatus;
+  vercel: ProviderOAuthStatus;
+}
+
 export interface McpToolSummary {
   name: string;
   description: string;

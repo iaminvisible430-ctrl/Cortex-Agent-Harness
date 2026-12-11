@@ -3,6 +3,7 @@ import type { User } from 'firebase/auth';
 import {
   AppWindow,
   Check,
+  CheckCircle2,
   Cloud,
   Copy,
   ExternalLink,
@@ -22,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
+import { useProviderOAuth } from '../lib/oauthPopup.ts';
 import type {
   AccountApp,
   McpActivity,
@@ -94,8 +96,19 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [deployResult, setDeployResult] = useState<{ appId: string; url: string; inspect: string } | null>(null);
   const [githubResult, setGithubResult] = useState<{ appId: string; url: string } | null>(null);
+  const [deployError, setDeployError] = useState<{ appId?: string; message: string } | null>(null);
   const [deployingId, setDeployingId] = useState<string | null>(null);
   const [pushingId, setPushingId] = useState<string | null>(null);
+
+  const {
+    status: providerStatus,
+    loadingProvider,
+    error: providerError,
+    setupHint,
+    clearMessages: clearProviderMessages,
+    connectProvider,
+    disconnect: disconnectProvider,
+  } = useProviderOAuth(authUser);
 
   const mcpEndpoint =
     typeof window !== 'undefined' ? `${window.location.origin}/api/mcp` : 'https://your-app/api/mcp';
@@ -135,34 +148,101 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   };
 
   const handleDeployVercel = async (app: AccountApp) => {
+    setDeployError(null);
+    clearProviderMessages();
+    if (!authUser) {
+      setDeployError({ appId: app.id, message: 'Sign in with Google first to deploy to Vercel.' });
+      return;
+    }
+
+    if (!providerStatus?.vercel.connected) {
+      const authorized = await connectProvider('vercel');
+      if (!authorized) return;
+    }
+
     setDeployingId(app.id);
     try {
-      const token = authUser ? await authUser.getIdToken() : null;
-      const res = await fetch(`/api/account/apps/${app.id}/deploy-vercel`, {
+      const token = await authUser.getIdToken();
+      const res = await fetch(`/api/account/apps/${encodeURIComponent(app.id)}/deploy-vercel`, {
         method: 'POST',
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
       });
-      if (res.ok) {
-        const data = (await res.json()) as { deploymentUrl: string; inspectUrl: string };
-        setDeployResult({ appId: app.id, url: data.deploymentUrl, inspect: data.inspectUrl });
+      const data = (await res.json().catch(() => ({}))) as {
+        deploymentUrl?: string;
+        inspectUrl?: string;
+        error?: string;
+        message?: string;
+        authRequired?: boolean;
+      };
+      if (res.ok && data.deploymentUrl) {
+        setDeployResult({
+          appId: app.id,
+          url: data.deploymentUrl,
+          inspect: data.inspectUrl || data.deploymentUrl,
+        });
+      } else {
+        setDeployError({
+          appId: app.id,
+          message: data.message || data.error || 'Vercel deployment did not succeed.',
+        });
       }
+    } catch (err) {
+      setDeployError({
+        appId: app.id,
+        message: err instanceof Error ? err.message : 'Vercel deployment request failed.',
+      });
     } finally {
       setDeployingId(null);
     }
   };
 
   const handlePushGithub = async (app: AccountApp) => {
+    setDeployError(null);
+    clearProviderMessages();
+    if (!authUser) {
+      setDeployError({ appId: app.id, message: 'Sign in with Google first to push to GitHub.' });
+      return;
+    }
+
+    if (!providerStatus?.github.connected) {
+      const authorized = await connectProvider('github');
+      if (!authorized) return;
+    }
+
     setPushingId(app.id);
     try {
-      const token = authUser ? await authUser.getIdToken() : null;
-      const res = await fetch(`/api/account/apps/${app.id}/push-github`, {
+      const token = await authUser.getIdToken();
+      const res = await fetch(`/api/account/apps/${encodeURIComponent(app.id)}/push-github`, {
         method: 'POST',
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
       });
-      if (res.ok) {
-        const data = (await res.json()) as { repoUrl: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        repoUrl?: string;
+        error?: string;
+        message?: string;
+        authRequired?: boolean;
+      };
+      if (res.ok && data.repoUrl) {
         setGithubResult({ appId: app.id, url: data.repoUrl });
+      } else {
+        setDeployError({
+          appId: app.id,
+          message: data.message || data.error || 'GitHub push did not succeed.',
+        });
       }
+    } catch (err) {
+      setDeployError({
+        appId: app.id,
+        message: err instanceof Error ? err.message : 'GitHub repository push failed.',
+      });
     } finally {
       setPushingId(null);
     }
@@ -555,9 +635,121 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </form>
           </div>
 
+          {/* Connected Deployment Accounts (GitHub & Vercel OAuth 2.0 + PKCE Popup) */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-800 dark:bg-[#111827]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#7C68EE]" />
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    GitHub &amp; Vercel OAuth 2.0 + PKCE Accounts
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Connect via OAuth 2.0 Authorization Code + PKCE (S256) popup so you and MAI push to real repositories and live Vercel deployments.
+                  </p>
+                </div>
+              </div>
+              <a
+                href="/oauth/authorize"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[#7C68EE]" />
+                <span>OAuth 2.0 Page</span>
+              </a>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {(['github', 'vercel'] as const).map((provider) => {
+                const info = provider === 'github' ? providerStatus?.github : providerStatus?.vercel;
+                const isBusy = loadingProvider === provider;
+                const label = provider === 'github' ? 'GitHub' : 'Vercel';
+                return (
+                  <div
+                    key={provider}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/50"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {provider === 'github' ? (
+                        <GitBranch className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Cloud className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          <span>{label}</span>
+                          <span className="rounded bg-[#ECE8FF] px-1 py-0.5 font-mono text-[9.5px] text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]">
+                            PKCE
+                          </span>
+                        </div>
+                        {info?.connected && info.account ? (
+                          <div className="flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <span className="truncate">@{info.account.username}</span>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Not connected
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {info?.connected ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void connectProvider(provider)}
+                            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            {isBusy ? 'Authorizing...' : 'Switch'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void disconnectProvider(provider)}
+                            className="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 cursor-pointer dark:border-rose-900/50 dark:bg-slate-800 dark:text-rose-400"
+                          >
+                            Disconnect
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void connectProvider(provider)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+                        >
+                          <Lock className="h-3 w-3" />
+                          <span>{isBusy ? 'Popup open...' : `Connect ${label}`}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {(providerError || (deployError && !deployError.appId)) && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
+                {providerError || deployError?.message}
+              </div>
+            )}
+
+            {setupHint && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs text-amber-900 space-y-1 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                <div className="font-semibold">{setupHint.message}</div>
+                <div className="text-[11px] leading-relaxed">
+                  Configure <code className="font-mono">{setupHint.missingEnv.join(' & ')}</code> and register callback URL:{' '}
+                  <code className="font-mono break-all">{setupHint.callbackUrl}</code>
+                </div>
+              </div>
+            )}
+          </div>
+
           {accountApps.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-400">
-              No apps saved to your account yet. Ask Cortex to build &amp; save an app, create one via external Claude/GPT/Gemini MCP, or save the current workspace above.
+              No apps saved to your account yet. Ask Cortex to build &amp; save an app, create one via MAI (MCP), or save the current workspace above.
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -601,10 +793,15 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                           href={githubResult.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="font-mono underline"
+                          className="font-mono underline break-all"
                         >
                           {githubResult.url}
                         </a>
+                      </div>
+                    )}
+                    {deployError?.appId === app.id && (
+                      <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1.5 text-[11px] text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
+                        {deployError.message}
                       </div>
                     )}
                   </div>
@@ -629,23 +826,47 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={deployingId === app.id}
+                        disabled={deployingId === app.id || loadingProvider === 'vercel'}
                         onClick={() => void handleDeployVercel(app)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                        title="Deploy to Vercel"
+                        title={
+                          providerStatus?.vercel.connected
+                            ? `Deploy live to Vercel (@${providerStatus.vercel.account?.username || 'connected'})`
+                            : 'Authorize Vercel via OAuth 2.0 + PKCE popup and deploy'
+                        }
                       >
                         <Cloud className="h-3 w-3 text-sky-500" />
-                        <span>{deployingId === app.id ? '...' : 'Vercel'}</span>
+                        <span>
+                          {deployingId === app.id
+                            ? 'Deploying...'
+                            : loadingProvider === 'vercel'
+                              ? 'Authorizing...'
+                              : providerStatus?.vercel.connected
+                                ? 'Vercel'
+                                : 'Connect & Vercel'}
+                        </span>
                       </button>
                       <button
                         type="button"
-                        disabled={pushingId === app.id}
+                        disabled={pushingId === app.id || loadingProvider === 'github'}
                         onClick={() => void handlePushGithub(app)}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                        title="Push to GitHub"
+                        title={
+                          providerStatus?.github.connected
+                            ? `Push to GitHub (@${providerStatus.github.account?.username || 'connected'})`
+                            : 'Authorize GitHub via OAuth 2.0 + PKCE popup and push'
+                        }
                       >
                         <GitBranch className="h-3 w-3 text-emerald-500" />
-                        <span>{pushingId === app.id ? '...' : 'GitHub'}</span>
+                        <span>
+                          {pushingId === app.id
+                            ? 'Pushing...'
+                            : loadingProvider === 'github'
+                              ? 'Authorizing...'
+                              : providerStatus?.github.connected
+                                ? 'GitHub'
+                                : 'Connect & GitHub'}
+                        </span>
                       </button>
                     </div>
                     <button
