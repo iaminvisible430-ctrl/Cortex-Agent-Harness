@@ -127,7 +127,7 @@ export interface ProviderOAuthStatus {
   connected: boolean;
   callbackUrl: string;
   pkceSupported: boolean;
-  authMode?: 'pkce' | 'integration';
+  authMode?: 'pkce' | 'integration' | 'token';
   integrationSlug?: string;
   scopes: string[];
   account: ProviderAccountInfo | null;

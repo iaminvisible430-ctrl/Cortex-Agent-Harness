@@ -332,6 +332,45 @@ export function useProviderOAuth(authUser: User | null) {
     [authUser, refreshStatus, stopPolling],
   );
 
+  const connectVercelToken = useCallback(
+    async (vercelToken: string): Promise<boolean> => {
+      setError(null);
+      setSetupHint(null);
+      setLoadingProvider('vercel');
+      try {
+        const idToken = authUser ? await authUser.getIdToken() : null;
+        const res = await fetch('/api/oauth/providers/vercel/token', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            ...getProviderClientHeaders(),
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          },
+          body: JSON.stringify({ token: vercelToken.trim() }),
+        });
+        const data = (await res.json().catch(() => ({}))) as ProviderConnectionsStatus & {
+          error?: string;
+        };
+        if (data.clientSessionId) {
+          writeStoredClientSid(data.clientSessionId);
+        }
+        if (!res.ok) {
+          setError(data.error || 'Failed to verify Vercel token.');
+          return false;
+        }
+        setStatus(data);
+        return Boolean(data.vercel?.connected);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to connect Vercel token.');
+        return false;
+      } finally {
+        setLoadingProvider(null);
+      }
+    },
+    [authUser],
+  );
+
   const disconnect = useCallback(
     async (provider: OAuthProviderId) => {
       setError(null);
@@ -368,6 +407,7 @@ export function useProviderOAuth(authUser: User | null) {
     },
     refreshStatus,
     connectProvider,
+    connectVercelToken,
     disconnect,
   };
 }

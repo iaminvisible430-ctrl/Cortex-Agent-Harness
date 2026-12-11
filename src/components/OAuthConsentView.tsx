@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Cloud,
   Copy,
+  ExternalLink,
   FolderGit2,
   GitBranch,
   KeyRound,
@@ -78,13 +79,17 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showVercelTokenForm, setShowVercelTokenForm] = useState(false);
+  const [vercelTokenInput, setVercelTokenInput] = useState('');
 
   const {
     status: providerStatus,
     loadingProvider,
     error: providerError,
     setupHint,
+    clearMessages,
     connectProvider,
+    connectVercelToken,
     disconnect,
   } = useProviderOAuth(authUser);
 
@@ -192,9 +197,29 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
     const title = provider === 'github' ? 'GitHub' : 'Vercel';
     const Icon = provider === 'github' ? GitBranch : Cloud;
     const isConnecting = loadingProvider === provider;
+    const isTokenMode = provider === 'vercel' && info?.authMode !== 'integration';
     const callbackUrl =
       info?.callbackUrl ||
       (typeof window !== 'undefined' ? `${window.location.origin}/auth/${provider}/callback` : '');
+
+    const onActionClick = () => {
+      clearMessages();
+      if (isTokenMode) {
+        setShowVercelTokenForm((prev) => !prev);
+      } else {
+        void connectProvider(provider);
+      }
+    };
+
+    const handleVercelSubmit = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!vercelTokenInput.trim()) return;
+      const ok = await connectVercelToken(vercelTokenInput);
+      if (ok) {
+        setVercelTokenInput('');
+        setShowVercelTokenForm(false);
+      }
+    };
 
     return (
       <div
@@ -212,9 +237,13 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
-                <span>{title} OAuth 2.0</span>
+                <span>{provider === 'github' ? 'GitHub OAuth 2.0' : 'Vercel Deployment'}</span>
                 <span className="rounded bg-[#ECE8FF] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]">
-                  {info?.authMode === 'integration' ? 'Integration' : 'PKCE S256'}
+                  {provider === 'github'
+                    ? 'PKCE S256'
+                    : info?.authMode === 'integration'
+                      ? 'Integration'
+                      : 'Client Token'}
                 </span>
               </div>
               {info?.connected && info.account ? (
@@ -229,7 +258,9 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {provider === 'github'
                     ? 'Authorize popup to create & push repos'
-                    : 'Authorize popup to deploy live sites'}
+                    : isTokenMode
+                      ? 'Connect personal Vercel token to deploy live sites'
+                      : 'Authorize popup to deploy live sites'}
                 </div>
               )}
             </div>
@@ -241,10 +272,10 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                 <button
                   type="button"
                   disabled={isConnecting}
-                  onClick={() => void connectProvider(provider)}
+                  onClick={onActionClick}
                   className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
-                  {isConnecting ? 'Authorizing...' : 'Reconnect'}
+                  {isConnecting ? 'Connecting...' : isTokenMode ? 'Switch Token' : 'Reconnect'}
                 </button>
                 <button
                   type="button"
@@ -258,31 +289,78 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
               <button
                 type="button"
                 disabled={isConnecting}
-                onClick={() => void connectProvider(provider)}
+                onClick={onActionClick}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-[11px] font-medium text-white shadow-xs hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
               >
                 <Lock className="h-3 w-3" />
-                <span>{isConnecting ? 'Waiting for popup...' : `Authorize ${title}`}</span>
+                <span>
+                  {isConnecting
+                    ? isTokenMode
+                      ? 'Verifying...'
+                      : 'Waiting for popup...'
+                    : isTokenMode
+                      ? 'Add Vercel Token'
+                      : `Authorize ${title}`}
+                </span>
               </button>
             )}
           </div>
         </div>
 
-        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 font-mono text-[10.5px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
-          <span className="truncate">Callback: {callbackUrl}</span>
-          <button
-            type="button"
-            onClick={() => copyValue(`cb_${provider}`, callbackUrl)}
-            className="shrink-0 text-slate-400 hover:text-slate-700 cursor-pointer dark:hover:text-slate-200"
-            title="Copy callback URL"
-          >
-            {copiedKey === `cb_${provider}` ? (
-              <Check className="h-3 w-3 text-emerald-500" />
-            ) : (
-              <Copy className="h-3 w-3" />
-            )}
-          </button>
-        </div>
+        {isTokenMode && showVercelTokenForm && (
+          <form onSubmit={(e) => void handleVercelSubmit(e)} className="mt-3 space-y-2 border-t border-slate-200/80 pt-3 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-600 dark:text-slate-300">
+                Paste a Vercel token from <span className="font-mono">vercel.com/account/tokens</span>:
+              </span>
+              <a
+                href="https://vercel.com/account/tokens"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-sky-600 hover:underline dark:text-sky-400"
+              >
+                <span>Get token</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="password"
+                value={vercelTokenInput}
+                onChange={(e) => setVercelTokenInput(e.target.value)}
+                placeholder="Paste Vercel access token..."
+                autoComplete="off"
+                className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-base sm:text-xs font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={isConnecting || !vercelTokenInput.trim()}
+                className="inline-flex items-center justify-center gap-1 rounded-lg bg-[#111827] px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE]"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>{isConnecting ? 'Verifying...' : 'Verify & Connect'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        {!isTokenMode && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-1.5 font-mono text-[10.5px] text-slate-500 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+            <span className="truncate">Callback: {callbackUrl}</span>
+            <button
+              type="button"
+              onClick={() => copyValue(`cb_${provider}`, callbackUrl)}
+              className="shrink-0 text-slate-400 hover:text-slate-700 cursor-pointer dark:hover:text-slate-200"
+              title="Copy callback URL"
+            >
+              {copiedKey === `cb_${provider}` ? (
+                <Check className="h-3 w-3 text-emerald-500" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+            </button>
+          </div>
+        )}
       </div>
     );
   };

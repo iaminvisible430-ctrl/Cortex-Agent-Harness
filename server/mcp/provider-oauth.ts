@@ -307,7 +307,7 @@ function getProviderConfig(provider: OAuthProviderId): {
   authorizeUrl: string;
   tokenUrl: string;
   scopes: string[];
-  authMode: 'pkce' | 'integration';
+  authMode: 'pkce' | 'integration' | 'token';
   integrationSlug?: string;
 } {
   if (provider === 'github') {
@@ -333,12 +333,12 @@ function getProviderConfig(provider: OAuthProviderId): {
     };
   }
   return {
-    clientId: (process.env['VERCEL_CLIENT_ID'] || '').trim(),
-    clientSecret: (process.env['VERCEL_CLIENT_SECRET'] || '').trim(),
-    authorizeUrl: 'https://vercel.com/oauth/authorize',
-    tokenUrl: 'https://api.vercel.com/login/oauth/token',
-    scopes: ['openid', 'email', 'profile', 'offline_access'],
-    authMode: 'pkce',
+    clientId: '',
+    clientSecret: '',
+    authorizeUrl: 'https://vercel.com/account/tokens',
+    tokenUrl: 'https://api.vercel.com/v2/user',
+    scopes: ['deployments:read-write', 'projects:read-write', 'user:read'],
+    authMode: 'token',
   };
 }
 
@@ -460,10 +460,10 @@ function buildConnectionsStatusPayload(
     const stored = provider === 'github' ? session.github : session.vercel;
     return {
       provider,
-      configured: Boolean(cfg.clientId),
+      configured: cfg.authMode === 'token' ? true : Boolean(cfg.clientId),
       connected: Boolean(stored?.accessToken || stored?.installationId),
       callbackUrl: getProviderRedirectUri(provider, req),
-      pkceSupported: true,
+      pkceSupported: cfg.authMode === 'pkce',
       authMode: cfg.authMode,
       ...(cfg.integrationSlug ? { integrationSlug: cfg.integrationSlug } : {}),
       scopes: cfg.scopes,
@@ -661,6 +661,14 @@ export function createProviderAuthorizationUrl(
   const cfg = getProviderConfig(provider);
   const callbackUrl = getProviderRedirectUri(provider, req);
   const clientSessionId = resolveOrIssueClientSessionId(req);
+
+  if (cfg.authMode === 'token') {
+    return {
+      error: 'Vercel connects using a personal access token (not PKCE popup). Enter your Vercel token directly to connect.',
+      callbackUrl,
+      missingEnv: [],
+    };
+  }
 
   if (!cfg.clientId) {
     const prefix = provider === 'github' ? 'GITHUB' : 'VERCEL';
@@ -1184,6 +1192,117 @@ export function disconnectProvider(
   }
 }
 
+export async function connectVercelWithTokenAsync(
+  req: Request,
+  res: Response,
+  rawToken: string,
+  opts?: { uid?: string; fbIdToken?: string | null },
+): Promise<ProviderConnectionsStatus> {
+  const cleanToken = rawToken.trim();
+  if (!cleanToken || cleanToken.length < 10 || cleanToken.length > 512 || /[\r\n\s]/.test(cleanToken)) {
+    throw new Error('Enter a valid Vercel access token from vercel.com/account/tokens.');
+  }
+
+  const clientSessionId = resolveOrIssueClientSessionId(req);
+  const ownerCtx = { uid: opts?.uid, clientSessionId };
+
+  const userRes = await fetch('https://api.vercel.com/v2/user', {
+    headers: {
+      Authorization: `Bearer ${cleanToken}`,
+      Accept: 'application/json',
+    },
+  });
+  const vJson = (await userRes.json().catch(() => ({}))) as {
+    user?: {
+      id?: string;
+      uid?: string;
+      username?: string;
+      name?: string;
+      email?: string;
+      avatar?: string;
+      defaultTeamId?: string | null;
+    };
+    error?: { message?: string };
+    id?: string;
+    uid?: string;
+    username?: string;
+    name?: string;
+    email?: string;
+    avatar?: string;
+    defaultTeamId?: string | null;
+  };
+
+  if (!userRes.ok) {
+    const msg =
+      vJson.error?.message || `Vercel rejected the token (HTTP ${userRes.status}). Check that it is valid and not expired.`;
+    setLastProviderError('vercel', msg, ownerCtx);
+    throw new Error(msg);
+  }
+
+  const vUser = vJson.user ?? (vJson.username || vJson.email || vJson.id ? vJson : undefined);
+  if (!vUser?.username && !vUser?.email && !vUser?.id && !vUser?.uid) {
+    const msg = 'Could not read Vercel account details from that token.';
+    setLastProviderError('vercel', msg, ownerCtx);
+    throw new Error(msg);
+  }
+
+  const uname = vUser.username || vUser.email || String(vUser.id || vUser.uid);
+  const account: ProviderAccountInfo = {
+    id: String(vUser.id || vUser.uid || uname),
+    username: uname,
+    name: vUser.name || uname,
+    ...(vUser.email ? { email: vUser.email } : {}),
+    ...(vUser.avatar ? { avatarUrl: `https://vercel.com/api/www/avatar/${vUser.avatar}?s=64` } : {}),
+    profileUrl: vUser.username ? `https://vercel.com/${vUser.username}` : 'https://vercel.com/dashboard',
+    connectedAt: Date.now(),
+  };
+
+  let discoveredTeamId: string | undefined =
+    typeof vUser.defaultTeamId === 'string' && vUser.defaultTeamId ? vUser.defaultTeamId : undefined;
+  if (!discoveredTeamId) {
+    const teamInfo = await fetchVercelUserTeamsAndDefault(cleanToken);
+    discoveredTeamId = teamInfo.defaultTeamId || teamInfo.teams[0]?.id;
+  }
+
+  const stored: StoredProviderToken = {
+    accessToken: cleanToken,
+    ...(discoveredTeamId ? { teamId: discoveredTeamId } : {}),
+    account,
+  };
+
+  const existing = readProviderSession(req, opts?.uid, clientSessionId);
+  const updated: ProviderSessionRecord = {
+    ...existing,
+    vercel: stored,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  };
+
+  const curCs = clientSessionTokens.get(clientSessionId) ?? { updatedAt: Date.now() };
+  curCs.vercel = stored;
+  curCs.updatedAt = Date.now();
+  clientSessionTokens.set(clientSessionId, curCs);
+
+  if (opts?.uid) {
+    const curUidMap = uidTokens.get(opts.uid) ?? {};
+    curUidMap.vercel = stored;
+    uidTokens.set(opts.uid, curUidMap);
+
+    const idToken = opts.fbIdToken || (await resolveFirebaseIdTokenForUid(opts.uid));
+    if (idToken) {
+      await saveSealedProviderRecordToFirestoreRest(
+        opts.uid,
+        'vercel',
+        sealAesJson(stored),
+        idToken,
+      );
+    }
+  }
+
+  clearLastProviderError('vercel', ownerCtx);
+  writeProviderSessionCookie(res, req, updated);
+  return buildConnectionsStatusPayload(req, updated, clientSessionId, opts?.uid);
+}
+
 export async function disconnectProviderAsync(
   provider: OAuthProviderId,
   req: Request,
@@ -1321,21 +1440,22 @@ export async function deployAppToVercelReal(
     if (matchedTeam && matchedTeam.id !== initialTeamId) {
       attempt = await postDeployment({ teamId: matchedTeam.id });
     } else {
-      attempt = await postDeployment(initialTeamId ? { slug: neededSlug } : {});
+      attempt = await postDeployment({ slug: neededSlug });
+    }
+  }
+
+  if (!attempt.res.ok && initialTeamId) {
+    const personalAttempt = await postDeployment({});
+    if (personalAttempt.res.ok) {
+      attempt = personalAttempt;
     }
   }
 
   if (!attempt.res.ok || !attempt.data.url) {
     const rawMessage = attempt.data.error?.message || `Vercel API deployment failed (${attempt.res.status})`;
     if (/not authorized|scope|forbidden/i.test(rawMessage) || attempt.res.status === 403) {
-      const slug = getVercelIntegrationSlug();
-      if (!slug) {
-        throw new Error(
-          `${rawMessage} — "Sign in with Vercel" (Team Settings → Apps) only issues OpenID identity tokens (Deployments API permissions there are private beta). To deploy to Vercel via OAuth, create a Vercel Integration in Vercel Dashboard → Integrations → Integrations Console with Deployments (Read & Write) & Projects (Read & Write), set VERCEL_INTEGRATION_SLUG + VERCEL_CLIENT_ID + VERCEL_CLIENT_SECRET, then reconnect Vercel.`,
-        );
-      }
       throw new Error(
-        `${rawMessage} — In your Vercel Integration settings, verify Deployments (Read & Write), Projects (Read & Write), and User (Read) permissions are enabled, then click Switch / Reconnect on Vercel.`,
+        `${rawMessage} — Check that your Vercel token has Full Account scope (or includes this team/project), then reconnect Vercel.`,
       );
     }
     throw new Error(rawMessage);

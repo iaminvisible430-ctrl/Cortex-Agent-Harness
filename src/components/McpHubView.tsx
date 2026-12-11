@@ -99,6 +99,9 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [deployError, setDeployError] = useState<{ appId?: string; message: string } | null>(null);
   const [deployingId, setDeployingId] = useState<string | null>(null);
   const [pushingId, setPushingId] = useState<string | null>(null);
+  const [showVercelTokenForm, setShowVercelTokenForm] = useState(false);
+  const [vercelTokenInput, setVercelTokenInput] = useState('');
+  const [pendingVercelApp, setPendingVercelApp] = useState<AccountApp | null>(null);
 
   const {
     status: providerStatus,
@@ -107,6 +110,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     setupHint,
     clearMessages: clearProviderMessages,
     connectProvider,
+    connectVercelToken,
     disconnect: disconnectProvider,
   } = useProviderOAuth(authUser);
 
@@ -147,19 +151,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     }
   };
 
-  const handleDeployVercel = async (app: AccountApp) => {
-    setDeployError(null);
-    clearProviderMessages();
-    if (!authUser) {
-      setDeployError({ appId: app.id, message: 'Sign in with Google first to deploy to Vercel.' });
-      return;
-    }
-
-    if (!providerStatus?.vercel.connected) {
-      const authorized = await connectProvider('vercel');
-      if (!authorized) return;
-    }
-
+  const executeVercelDeploy = async (app: AccountApp) => {
+    if (!authUser) return;
     setDeployingId(app.id);
     try {
       const token = await authUser.getIdToken();
@@ -198,6 +191,43 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
       });
     } finally {
       setDeployingId(null);
+    }
+  };
+
+  const handleDeployVercel = async (app: AccountApp) => {
+    setDeployError(null);
+    clearProviderMessages();
+    if (!authUser) {
+      setDeployError({ appId: app.id, message: 'Sign in with Google first to deploy to Vercel.' });
+      return;
+    }
+
+    if (!providerStatus?.vercel.connected) {
+      if (providerStatus?.vercel.authMode === 'integration') {
+        const authorized = await connectProvider('vercel');
+        if (!authorized) return;
+      } else {
+        setPendingVercelApp(app);
+        setShowVercelTokenForm(true);
+        return;
+      }
+    }
+
+    await executeVercelDeploy(app);
+  };
+
+  const handleSubmitVercelToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vercelTokenInput.trim()) return;
+    const ok = await connectVercelToken(vercelTokenInput);
+    if (ok) {
+      setVercelTokenInput('');
+      setShowVercelTokenForm(false);
+      const targetApp = pendingVercelApp;
+      setPendingVercelApp(null);
+      if (targetApp) {
+        await executeVercelDeploy(targetApp);
+      }
     }
   };
 
@@ -637,17 +667,17 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </form>
           </div>
 
-          {/* Connected Deployment Accounts (GitHub & Vercel OAuth 2.0 + PKCE Popup) */}
+          {/* Connected Deployment Accounts (GitHub OAuth 2.0 + PKCE Popup & Vercel Client Token) */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-800 dark:bg-[#111827]">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-[#7C68EE]" />
                 <div>
                   <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    GitHub &amp; Vercel OAuth 2.0 + PKCE Accounts
+                    Deployment Accounts (GitHub PKCE &amp; Vercel Client Token)
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Connect via OAuth 2.0 Authorization Code + PKCE (S256) popup so you and MAI push to real repositories and live Vercel deployments.
+                    Connect GitHub via OAuth 2.0 + PKCE popup and Vercel via your personal client token so you and MAI deploy to your own accounts.
                   </p>
                 </div>
               </div>
@@ -665,6 +695,24 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 const info = provider === 'github' ? providerStatus?.github : providerStatus?.vercel;
                 const isBusy = loadingProvider === provider;
                 const label = provider === 'github' ? 'GitHub' : 'Vercel';
+                const isTokenMode = provider === 'vercel' && info?.authMode !== 'integration';
+                const badgeText =
+                  provider === 'github'
+                    ? 'PKCE'
+                    : info?.authMode === 'integration'
+                      ? 'INTEGRATION'
+                      : 'CLIENT TOKEN';
+
+                const onConnectClick = () => {
+                  clearProviderMessages();
+                  if (isTokenMode) {
+                    setPendingVercelApp(null);
+                    setShowVercelTokenForm((prev) => !prev);
+                  } else {
+                    void connectProvider(provider);
+                  }
+                };
+
                 return (
                   <div
                     key={provider}
@@ -680,7 +728,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                           <span>{label}</span>
                           <span className="rounded bg-[#ECE8FF] px-1 py-0.5 font-mono text-[9.5px] text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]">
-                            {info?.authMode === 'integration' ? 'INTEGRATION' : 'PKCE'}
+                            {badgeText}
                           </span>
                         </div>
                         {info?.connected && info.account ? (
@@ -702,10 +750,10 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => void connectProvider(provider)}
+                            onClick={onConnectClick}
                             className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                           >
-                            {isBusy ? 'Authorizing...' : 'Switch'}
+                            {isBusy ? 'Connecting...' : 'Switch'}
                           </button>
                           <button
                             type="button"
@@ -719,11 +767,17 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void connectProvider(provider)}
+                          onClick={onConnectClick}
                           className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
                         >
                           <Lock className="h-3 w-3" />
-                          <span>{isBusy ? 'Popup open...' : `Connect ${label}`}</span>
+                          <span>
+                            {isBusy
+                              ? isTokenMode
+                                ? 'Verifying...'
+                                : 'Popup open...'
+                              : `Connect ${label}`}
+                          </span>
                         </button>
                       )}
                     </div>
@@ -731,6 +785,65 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 );
               })}
             </div>
+
+            {showVercelTokenForm && (
+              <form
+                onSubmit={(e) => void handleSubmitVercelToken(e)}
+                className="rounded-xl border border-sky-200 bg-sky-50/60 p-3 space-y-2.5 dark:border-sky-900/50 dark:bg-sky-950/20"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {pendingVercelApp
+                      ? `Connect your Vercel client token to deploy "${pendingVercelApp.name}"`
+                      : 'Connect your Vercel account via Client Token'}
+                  </div>
+                  <a
+                    href="https://vercel.com/account/tokens"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-300"
+                  >
+                    <span>Create token on Vercel</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Create a token with <strong>Full Account</strong> scope (or your team scope) at{' '}
+                  <span className="font-mono">vercel.com/account/tokens</span> and paste it below. Your token is verified server-side and encrypted for your account.
+                </p>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="password"
+                    value={vercelTokenInput}
+                    onChange={(e) => setVercelTokenInput(e.target.value)}
+                    placeholder="Paste Vercel access token..."
+                    autoComplete="off"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-base sm:text-xs font-mono text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={loadingProvider === 'vercel' || !vercelTokenInput.trim()}
+                      className="inline-flex min-h-[38px] sm:min-h-0 flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-lg bg-[#111827] px-3 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      <span>{loadingProvider === 'vercel' ? 'Verifying...' : 'Verify & Connect'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowVercelTokenForm(false);
+                        setPendingVercelApp(null);
+                        setVercelTokenInput('');
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
 
             {(providerError || (deployError && !deployError.appId)) && (
               <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">

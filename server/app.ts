@@ -55,6 +55,7 @@ import {
   handleValidateAuthorizeRequest,
 } from './mcp/oauth.ts';
 import {
+  connectVercelWithTokenAsync,
   createProviderAuthorizationUrl,
   deployAppToVercelReal,
   disconnectProviderAsync,
@@ -215,6 +216,35 @@ export function createApiApp(): express.Express {
 
   app.get(['/auth/vercel/callback', '/auth/vercel/callback/'], (req: Request, res: Response) => {
     void handleProviderOAuthCallback('vercel', req, res);
+  });
+
+  app.post('/api/oauth/providers/vercel/token', async (req: Request, res: Response) => {
+    if (req.headers.origin) {
+      if (!isAllowedRequestOrigin(req)) {
+        res.status(403).json({ error: 'Forbidden origin' });
+        return;
+      }
+    } else if (!req.headers['x-provider-client-id'] && !req.headers.authorization) {
+      res.status(403).json({ error: 'Forbidden request' });
+      return;
+    }
+    const body = (req.body ?? {}) as { token?: string };
+    const rawToken = typeof body.token === 'string' ? body.token : '';
+    const user = await resolveOptionalAccountUser(req);
+    const idToken = extractBearerToken(req);
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
+    }
+    try {
+      const status = await connectVercelWithTokenAsync(req, res, rawToken, {
+        uid: user?.uid,
+        fbIdToken: user ? idToken : null,
+      });
+      res.json(status);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to connect Vercel token';
+      res.status(400).json({ error: msg });
+    }
   });
 
   app.post('/api/oauth/providers/:provider/disconnect', async (req: Request, res: Response) => {
