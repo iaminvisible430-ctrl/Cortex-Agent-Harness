@@ -1,6 +1,11 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { verifyFirebaseIdToken } from './backend-mcp.ts';
+import {
+  rememberUserFirebaseTokens,
+  sealFirebaseRefreshToken,
+  unsealFirebaseRefreshToken,
+} from './firestore-rest.ts';
 
 interface GlobalOAuthState {
   signingSecret?: Buffer;
@@ -101,10 +106,12 @@ interface AuthCodePayload {
   uid: string;
   email: string;
   clientId: string;
+  clientName?: string;
   redirectUri: string;
   codeChallenge: string;
   scope: string;
   resource?: string;
+  fbRef?: string;
   exp: number;
 }
 
@@ -113,8 +120,10 @@ export interface OAuthAccessTokenPayload {
   uid: string;
   email: string;
   clientId: string;
+  clientName?: string;
   scope: string;
   resource?: string;
+  fbRef?: string;
   exp: number;
   kind: 'access';
 }
@@ -124,8 +133,10 @@ interface OAuthRefreshTokenPayload {
   uid: string;
   email: string;
   clientId: string;
+  clientName?: string;
   scope: string;
   resource?: string;
+  fbRef?: string;
   exp: number;
   kind: 'refresh';
 }
@@ -158,6 +169,10 @@ export function verifyOAuthAccessToken(rawToken: string): OAuthAccessTokenPayloa
   if (Date.now() > decoded.exp) return null;
   if (getRevokedOAuthTokens().has(decoded.tokenId)) return null;
   return decoded;
+}
+
+export function unsealOAuthFbRefreshToken(fbRef: string | undefined): string | undefined {
+  return unsealFirebaseRefreshToken(fbRef, getOAuthSigningSecret());
 }
 
 // RFC 9728 Protected Resource Metadata
@@ -325,6 +340,7 @@ export function handleValidateAuthorizeRequest(req: Request, res: Response): voi
 export async function handleApproveAuthorizeRequest(req: Request, res: Response): Promise<void> {
   const body = (req.body ?? {}) as {
     idToken?: string;
+    fbRefreshToken?: string;
     client_id?: string;
     redirect_uri?: string;
     response_type?: string;
@@ -335,7 +351,8 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     resource?: string;
   };
 
-  const user = await verifyFirebaseIdToken(String(body.idToken ?? ''));
+  const idToken = String(body.idToken ?? '');
+  const user = await verifyFirebaseIdToken(idToken);
   if (!user) {
     res.status(401).json({
       error: 'access_denied',
@@ -343,6 +360,12 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     });
     return;
   }
+
+  const fbRefreshToken = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : '';
+  rememberUserFirebaseTokens(user.uid, { idToken, refreshToken: fbRefreshToken || undefined });
+  const sealedFbRef = fbRefreshToken
+    ? sealFirebaseRefreshToken(fbRefreshToken, getOAuthSigningSecret())
+    : undefined;
 
   const clientId = String(body.client_id ?? '');
   const redirectUri = String(body.redirect_uri ?? '');
@@ -372,10 +395,12 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     uid: user.uid,
     email: user.email,
     clientId,
+    clientName: client.clientName,
     redirectUri,
     codeChallenge,
     scope,
     resource: body.resource ? String(body.resource) : undefined,
+    ...(sealedFbRef ? { fbRef: sealedFbRef } : {}),
     exp: Date.now() + 5 * 60 * 1000,
   });
 
@@ -506,8 +531,10 @@ export function handleOAuthToken(req: Request, res: Response): void {
       uid: payload.uid,
       email: payload.email,
       clientId: payload.clientId,
+      clientName: payload.clientName || client.clientName,
       scope: payload.scope,
       resource: payload.resource,
+      ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
       exp: Date.now() + 3600 * 1000,
       kind: 'access',
     });
@@ -517,8 +544,10 @@ export function handleOAuthToken(req: Request, res: Response): void {
       uid: payload.uid,
       email: payload.email,
       clientId: payload.clientId,
+      clientName: payload.clientName || client.clientName,
       scope: payload.scope,
       resource: payload.resource,
+      ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
       exp: Date.now() + 30 * 24 * 3600 * 1000,
       kind: 'refresh',
     });
@@ -573,8 +602,10 @@ export function handleOAuthToken(req: Request, res: Response): void {
       uid: payload.uid,
       email: payload.email,
       clientId: payload.clientId,
+      clientName: payload.clientName || client.clientName,
       scope: payload.scope,
       resource: payload.resource,
+      ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
       exp: Date.now() + 3600 * 1000,
       kind: 'access',
     });
@@ -584,8 +615,10 @@ export function handleOAuthToken(req: Request, res: Response): void {
       uid: payload.uid,
       email: payload.email,
       clientId: payload.clientId,
+      clientName: payload.clientName || client.clientName,
       scope: payload.scope,
       resource: payload.resource,
+      ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
       exp: Date.now() + 30 * 24 * 3600 * 1000,
       kind: 'refresh',
     });

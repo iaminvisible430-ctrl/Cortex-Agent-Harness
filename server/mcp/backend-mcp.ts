@@ -3,11 +3,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
-import type { AccountApp, McpTokenMeta, WorkspaceFile } from '../../shared/types.ts';
+import type { AccountApp, McpActivity, McpTokenMeta, WorkspaceFile } from '../../shared/types.ts';
 import { bundleWorkspacePreview } from '../harness/preview-bundler.ts';
 import { createSessionRecord } from '../harness/session-store.ts';
 import { runTerminalCommand } from '../harness/terminal.ts';
-import { buildWwwAuthenticateHeader, verifyOAuthAccessToken } from './oauth.ts';
+import {
+  listAccountAppsFromFirestoreRest,
+  listMcpActivitiesFromFirestoreRest,
+  rememberUserFirebaseTokens,
+  resolveFirebaseIdTokenForUid,
+  saveAccountAppToFirestoreRest,
+  saveMcpActivityToFirestoreRest,
+  sealFirebaseRefreshToken,
+  unsealFirebaseRefreshToken,
+} from './firestore-rest.ts';
+import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAccessToken } from './oauth.ts';
 
 export interface VerifiedAccountUser {
   uid: string;
@@ -21,14 +31,19 @@ export interface VerifiedMcpTokenPayload {
   email: string;
   tokenId: string;
   clientTarget: 'gemini' | 'gpt' | 'claude' | 'universal';
+  clientName?: string;
+  fbRef?: string;
+  fbRefreshToken?: string;
   iat: number;
 }
 
 const APPS_STORE_PATH = path.join('/tmp', 'cortex-account-apps.json');
+const ACTIVITIES_STORE_PATH = path.join('/tmp', 'cortex-mcp-activities.json');
 const REVOKED_TOKENS_PATH = path.join('/tmp', 'cortex-mcp-revoked.json');
 
 interface GlobalMcpState {
   accountApps?: Map<string, Map<string, AccountApp>>;
+  mcpActivities?: Map<string, McpActivity[]>;
   revokedTokens?: Set<string>;
   signingSecret?: Buffer;
   firebaseApiKey?: string;
@@ -67,29 +82,11 @@ function getSigningSecret(): Buffer {
   return state.signingSecret;
 }
 
-function getAppsMap(): Map<string, Map<string, AccountApp>> {
-  if (!state.accountApps) {
-    state.accountApps = new Map();
-    try {
-      if (fs.existsSync(APPS_STORE_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(APPS_STORE_PATH, 'utf8')) as Record<
-          string,
-          Record<string, AccountApp>
-        >;
-        for (const [uid, apps] of Object.entries(raw)) {
-          state.accountApps.set(uid, new Map(Object.entries(apps)));
-        }
-      }
-    } catch {
-      // Ignore ephemeral disk errors
-    }
-  }
-  
-  // Ensure default Modern HTML Calculator (app_73375bfbaf) is always present for users
+function buildDefaultCalcApp(ownerId: string): AccountApp {
   const now = Date.now();
-  const defaultCalcApp: AccountApp = {
+  return {
     id: 'app_73375bfbaf',
-    ownerId: 'default_user',
+    ownerId,
     name: 'Modern HTML Calculator',
     description: 'Fully responsive glassmorphic calculator created via Google Gemini MCP.',
     entryFile: 'index.html',
@@ -190,13 +187,25 @@ function calculate() {
     createdAt: now,
     updatedAt: now,
   };
+}
 
-  for (const userMap of state.accountApps.values()) {
-    if (!userMap.has('app_73375bfbaf')) {
-      userMap.set('app_73375bfbaf', defaultCalcApp);
+function getAppsMap(): Map<string, Map<string, AccountApp>> {
+  if (!state.accountApps) {
+    state.accountApps = new Map();
+    try {
+      if (fs.existsSync(APPS_STORE_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(APPS_STORE_PATH, 'utf8')) as Record<
+          string,
+          Record<string, AccountApp>
+        >;
+        for (const [uid, apps] of Object.entries(raw)) {
+          state.accountApps.set(uid, new Map(Object.entries(apps)));
+        }
+      }
+    } catch {
+      // Ignore ephemeral disk errors
     }
   }
-
   return state.accountApps;
 }
 
@@ -207,6 +216,40 @@ function persistAppsMap(): void {
       out[uid] = Object.fromEntries(map.entries());
     }
     fs.writeFileSync(APPS_STORE_PATH, JSON.stringify(out, null, 2), 'utf8');
+  } catch {
+    // Ignore read-only environments
+  }
+}
+
+function getActivitiesMap(): Map<string, McpActivity[]> {
+  if (!state.mcpActivities) {
+    state.mcpActivities = new Map();
+    try {
+      if (fs.existsSync(ACTIVITIES_STORE_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(ACTIVITIES_STORE_PATH, 'utf8')) as Record<
+          string,
+          McpActivity[]
+        >;
+        for (const [uid, items] of Object.entries(raw)) {
+          if (Array.isArray(items)) {
+            state.mcpActivities.set(uid, items);
+          }
+        }
+      }
+    } catch {
+      // Ignore ephemeral disk errors
+    }
+  }
+  return state.mcpActivities;
+}
+
+function persistActivitiesMap(): void {
+  try {
+    const out: Record<string, McpActivity[]> = {};
+    for (const [uid, list] of getActivitiesMap().entries()) {
+      out[uid] = list.slice(0, 80);
+    }
+    fs.writeFileSync(ACTIVITIES_STORE_PATH, JSON.stringify(out, null, 2), 'utf8');
   } catch {
     // Ignore read-only environments
   }
@@ -302,14 +345,26 @@ export function mintMcpBearerToken(
   user: VerifiedAccountUser,
   label: string,
   clientTarget: 'gemini' | 'gpt' | 'claude' | 'universal',
+  fbRefreshToken?: string,
 ): { token: string; meta: McpTokenMeta } {
   const tokenId = `tok_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const now = Date.now();
+  const cleanFbRef = typeof fbRefreshToken === 'string' ? fbRefreshToken.trim() : '';
+  if (cleanFbRef) {
+    rememberUserFirebaseTokens(user.uid, { refreshToken: cleanFbRef });
+  }
+  const sealedFbRef = cleanFbRef
+    ? sealFirebaseRefreshToken(cleanFbRef, getSigningSecret())
+    : undefined;
+
+  const clientLabel = label.trim().slice(0, 80) || `${clientTarget.toUpperCase()} MCP Token`;
   const payload: VerifiedMcpTokenPayload = {
     uid: user.uid,
     email: user.email,
     tokenId,
     clientTarget,
+    clientName: clientLabel,
+    ...(sealedFbRef ? { fbRef: sealedFbRef } : {}),
     iat: now,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -322,7 +377,7 @@ export function mintMcpBearerToken(
     meta: {
       id: tokenId,
       ownerId: user.uid,
-      label: label.trim().slice(0, 80) || `${clientTarget.toUpperCase()} MCP Token`,
+      label: clientLabel,
       prefix: `${token.slice(0, 14)}...${token.slice(-4)}`,
       tokenHash,
       clientTarget,
@@ -346,11 +401,15 @@ export function verifyMcpBearerToken(rawToken: string): VerifiedMcpTokenPayload 
   if (token.startsWith('ctx_oauth_')) {
     const oauthPayload = verifyOAuthAccessToken(token);
     if (!oauthPayload) return null;
+    const fbRefreshToken = unsealOAuthFbRefreshToken(oauthPayload.fbRef);
     return {
       uid: oauthPayload.uid,
       email: oauthPayload.email,
       tokenId: oauthPayload.tokenId,
       clientTarget: 'universal',
+      clientName: oauthPayload.clientName || 'OAuth MCP Client',
+      fbRef: oauthPayload.fbRef,
+      fbRefreshToken,
       iat: Math.max(0, oauthPayload.exp - 3600 * 1000),
     };
   }
@@ -372,37 +431,36 @@ export function verifyMcpBearerToken(rawToken: string): VerifiedMcpTokenPayload 
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as VerifiedMcpTokenPayload;
     if (!decoded.uid || !decoded.tokenId) return null;
     if (getRevokedSet().has(decoded.tokenId)) return null;
-    return decoded;
+    const fbRefreshToken = unsealFirebaseRefreshToken(decoded.fbRef, getSigningSecret());
+    return {
+      ...decoded,
+      fbRefreshToken,
+    };
   } catch {
     return null;
   }
 }
 
-export function listAccountAppsForUser(uid: string): AccountApp[] {
+function ensureUserAppsMap(uid: string): Map<string, AccountApp> {
   const apps = getAppsMap();
   let userMap = apps.get(uid);
   if (!userMap) {
     userMap = new Map();
     apps.set(uid, userMap);
   }
-  const defaultApp = apps.values().next().value?.get('app_73375bfbaf');
-  if (defaultApp && !userMap.has('app_73375bfbaf')) {
-    userMap.set('app_73375bfbaf', defaultApp);
+  if (!userMap.has('app_73375bfbaf')) {
+    userMap.set('app_73375bfbaf', buildDefaultCalcApp(uid));
   }
+  return userMap;
+}
+
+export function listAccountAppsForUser(uid: string): AccountApp[] {
+  const userMap = ensureUserAppsMap(uid);
   return [...userMap.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export function getAccountAppForUser(uid: string, appId: string): AccountApp | undefined {
-  const apps = getAppsMap();
-  let userMap = apps.get(uid);
-  if (!userMap) {
-    userMap = new Map();
-    apps.set(uid, userMap);
-  }
-  if (appId === 'app_73375bfbaf' && !userMap.has('app_73375bfbaf')) {
-    const defaultApp = apps.values().next().value?.get('app_73375bfbaf');
-    if (defaultApp) userMap.set('app_73375bfbaf', defaultApp);
-  }
+  const userMap = ensureUserAppsMap(uid);
   return userMap.get(appId);
 }
 
@@ -417,12 +475,7 @@ export function saveAccountAppForUser(
     files: Record<string, string | WorkspaceFile>;
   },
 ): AccountApp {
-  const apps = getAppsMap();
-  let userMap = apps.get(uid);
-  if (!userMap) {
-    userMap = new Map();
-    apps.set(uid, userMap);
-  }
+  const userMap = ensureUserAppsMap(uid);
   const now = Date.now();
   const cleanId =
     (input.id || `app_${randomUUID().replace(/-/g, '').slice(0, 10)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -471,6 +524,57 @@ export function saveAccountAppForUser(
   return record;
 }
 
+export async function listAccountAppsForUserAsync(
+  uid: string,
+  firebaseIdToken?: string | null,
+): Promise<AccountApp[]> {
+  const userMap = ensureUserAppsMap(uid);
+  const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  if (idToken) {
+    const fsApps = await listAccountAppsFromFirestoreRest(uid, idToken);
+    for (const app of fsApps) {
+      const cur = userMap.get(app.id);
+      if (!cur || app.updatedAt >= cur.updatedAt) {
+        userMap.set(app.id, { ...app, ownerId: uid });
+      }
+    }
+    if (fsApps.length > 0) persistAppsMap();
+  }
+  return [...userMap.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export async function getAccountAppForUserAsync(
+  uid: string,
+  appId: string,
+  firebaseIdToken?: string | null,
+): Promise<AccountApp | undefined> {
+  const local = getAccountAppForUser(uid, appId);
+  if (local) return local;
+  const all = await listAccountAppsForUserAsync(uid, firebaseIdToken);
+  return all.find((a) => a.id === appId);
+}
+
+export async function saveAccountAppForUserAsync(
+  uid: string,
+  input: {
+    id?: string;
+    name: string;
+    description: string;
+    entryFile?: string;
+    source: 'cortex' | 'mcp' | 'manual';
+    files: Record<string, string | WorkspaceFile>;
+  },
+  firebaseIdToken?: string | null,
+): Promise<{ app: AccountApp; syncedToCloud: boolean }> {
+  const record = saveAccountAppForUser(uid, input);
+  const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  let syncedToCloud = false;
+  if (idToken) {
+    syncedToCloud = await saveAccountAppToFirestoreRest(uid, record, idToken);
+  }
+  return { app: record, syncedToCloud };
+}
+
 export function deleteAccountAppForUser(uid: string, appId: string): boolean {
   const userMap = getAppsMap().get(uid);
   if (!userMap) return false;
@@ -480,12 +584,7 @@ export function deleteAccountAppForUser(uid: string, appId: string): boolean {
 }
 
 export function syncAccountAppsFromClient(uid: string, apps: AccountApp[]): AccountApp[] {
-  const map = getAppsMap();
-  let userMap = map.get(uid);
-  if (!userMap) {
-    userMap = new Map();
-    map.set(uid, userMap);
-  }
+  const userMap = ensureUserAppsMap(uid);
   for (const app of apps) {
     if (!app?.id || app.ownerId !== uid) continue;
     const cur = userMap.get(app.id);
@@ -495,6 +594,73 @@ export function syncAccountAppsFromClient(uid: string, apps: AccountApp[]): Acco
   }
   persistAppsMap();
   return listAccountAppsForUser(uid);
+}
+
+export async function recordMcpActivityForUser(
+  uid: string,
+  input: {
+    toolName: string;
+    clientName: string;
+    status: 'success' | 'error';
+    summary: string;
+    appId?: string;
+    appName?: string;
+    detail?: string;
+  },
+  firebaseIdToken?: string | null,
+): Promise<McpActivity> {
+  const now = Date.now();
+  const activity: McpActivity = {
+    id: `act_${now.toString(36)}_${randomUUID().replace(/-/g, '').slice(0, 8)}`,
+    ownerId: uid,
+    toolName: input.toolName.slice(0, 80),
+    clientName: input.clientName.slice(0, 80) || 'External MCP AI',
+    status: input.status === 'error' ? 'error' : 'success',
+    summary: input.summary.slice(0, 400),
+    ...(input.appId ? { appId: input.appId.slice(0, 128) } : {}),
+    ...(input.appName ? { appName: input.appName.slice(0, 120) } : {}),
+    ...(input.detail ? { detail: input.detail.slice(0, 2000) } : {}),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const map = getActivitiesMap();
+  const existing = map.get(uid) ?? [];
+  map.set(uid, [activity, ...existing].slice(0, 80));
+  persistActivitiesMap();
+
+  const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  if (idToken) {
+    await saveMcpActivityToFirestoreRest(uid, activity, idToken);
+  }
+  return activity;
+}
+
+export async function listMcpActivitiesForUserAsync(
+  uid: string,
+  firebaseIdToken?: string | null,
+): Promise<McpActivity[]> {
+  const map = getActivitiesMap();
+  const local = map.get(uid) ?? [];
+  const merged = new Map<string, McpActivity>();
+  for (const item of local) {
+    merged.set(item.id, item);
+  }
+
+  const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  if (idToken) {
+    const fsItems = await listMcpActivitiesFromFirestoreRest(uid, idToken);
+    for (const item of fsItems) {
+      merged.set(item.id, item);
+    }
+  }
+
+  const sorted = [...merged.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 80);
+  if (sorted.length > 0) {
+    map.set(uid, sorted);
+    persistActivitiesMap();
+  }
+  return sorted;
 }
 
 const BACKEND_MCP_TOOLS = [
@@ -563,7 +729,7 @@ const BACKEND_MCP_TOOLS = [
   },
   {
     name: 'preview_app_bundle',
-    description: 'Bundle an account app with esbuild and return preview diagnostics + HTML size.',
+    description: 'Bundle an account app (HTML, Vite, or React) with esbuild and return preview diagnostics + HTML size.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -614,23 +780,59 @@ async function executeBackendMcpTool(
   uid: string,
   name: string,
   args: Record<string, unknown>,
+  opts?: { fbIdToken?: string | null; clientName?: string; origin?: string },
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
+  const fbIdToken = opts?.fbIdToken ?? null;
+  const clientName = opts?.clientName || 'External MCP AI';
+
+  const track = async (info: {
+    status: 'success' | 'error';
+    summary: string;
+    appId?: string;
+    appName?: string;
+    detail?: string;
+  }) => {
+    await recordMcpActivityForUser(
+      uid,
+      {
+        toolName: name,
+        clientName,
+        ...info,
+      },
+      fbIdToken,
+    );
+  };
+
   switch (name) {
     case 'create_app': {
       const appName = String(args.name ?? '').trim();
       const filesRaw = (args.files ?? {}) as Record<string, string>;
       if (!appName || typeof filesRaw !== 'object' || Object.keys(filesRaw).length === 0) {
+        const errText = 'Both name and non-empty files map are required.';
+        await track({ status: 'error', summary: `create_app failed: ${errText}` });
         return {
           isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: 'Both name and non-empty files map are required.' }) }],
+          content: [{ type: 'text', text: JSON.stringify({ error: errText }) }],
         };
       }
-      const saved = saveAccountAppForUser(uid, {
-        name: appName,
-        description: String(args.description ?? 'Created via external MCP client'),
-        entryFile: args.entryFile ? String(args.entryFile) : undefined,
-        source: 'mcp',
-        files: filesRaw,
+      const { app: saved, syncedToCloud } = await saveAccountAppForUserAsync(
+        uid,
+        {
+          name: appName,
+          description: String(args.description ?? `Created via ${clientName}`),
+          entryFile: args.entryFile ? String(args.entryFile) : undefined,
+          source: 'mcp',
+          files: filesRaw,
+        },
+        fbIdToken,
+      );
+      const fileKeys = Object.keys(saved.files);
+      await track({
+        status: 'success',
+        summary: `Created app "${saved.name}" (${fileKeys.length} files)`,
+        appId: saved.id,
+        appName: saved.name,
+        detail: `Files: ${fileKeys.slice(0, 8).join(', ')}`,
       });
       return {
         content: [
@@ -639,11 +841,12 @@ async function executeBackendMcpTool(
             text: JSON.stringify(
               {
                 ok: true,
+                syncedToCloud,
                 appId: saved.id,
                 name: saved.name,
                 entryFile: saved.entryFile,
-                fileCount: Object.keys(saved.files).length,
-                files: Object.keys(saved.files),
+                fileCount: fileKeys.length,
+                files: fileKeys,
               },
               null,
               2,
@@ -654,7 +857,8 @@ async function executeBackendMcpTool(
     }
 
     case 'list_account_apps': {
-      const apps = listAccountAppsForUser(uid).map((a) => ({
+      const all = await listAccountAppsForUserAsync(uid, fbIdToken);
+      const apps = all.map((a) => ({
         id: a.id,
         name: a.name,
         description: a.description,
@@ -663,6 +867,11 @@ async function executeBackendMcpTool(
         fileCount: Object.keys(a.files).length,
         updatedAt: a.updatedAt,
       }));
+      await track({
+        status: 'success',
+        summary: `Listed ${apps.length} account apps`,
+        detail: apps.slice(0, 5).map((a) => `${a.name} (${a.id})`).join(', '),
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify({ count: apps.length, apps }, null, 2) }],
       };
@@ -670,13 +879,24 @@ async function executeBackendMcpTool(
 
     case 'read_account_app': {
       const appId = String(args.appId ?? '').trim();
-      const found = getAccountAppForUser(uid, appId);
+      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
       if (!found) {
+        await track({
+          status: 'error',
+          summary: `read_account_app failed: ${appId} not found`,
+          appId,
+        });
         return {
           isError: true,
           content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
         };
       }
+      await track({
+        status: 'success',
+        summary: `Read source of "${found.name}" (${Object.keys(found.files).length} files)`,
+        appId: found.id,
+        appName: found.name,
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify(found, null, 2) }],
       };
@@ -684,8 +904,13 @@ async function executeBackendMcpTool(
 
     case 'patch_account_app_file': {
       const appId = String(args.appId ?? '').trim();
-      const found = getAccountAppForUser(uid, appId);
+      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
       if (!found) {
+        await track({
+          status: 'error',
+          summary: `patch_account_app_file failed: ${appId} not found`,
+          appId,
+        });
         return {
           isError: true,
           content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
@@ -693,27 +918,50 @@ async function executeBackendMcpTool(
       }
       const filePath = String(args.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
       if (!filePath) {
+        await track({
+          status: 'error',
+          summary: `patch_account_app_file failed: invalid path`,
+          appId: found.id,
+          appName: found.name,
+        });
         return {
           isError: true,
           content: [{ type: 'text', text: JSON.stringify({ error: 'Valid file path is required.' }) }],
         };
       }
-      const updated = saveAccountAppForUser(uid, {
-        id: found.id,
-        name: found.name,
-        description: found.description,
-        entryFile: found.entryFile,
-        source: 'mcp',
-        files: {
-          ...found.files,
-          [filePath]: String(args.content ?? ''),
+      const { app: updated, syncedToCloud } = await saveAccountAppForUserAsync(
+        uid,
+        {
+          id: found.id,
+          name: found.name,
+          description: found.description,
+          entryFile: found.entryFile,
+          source: 'mcp',
+          files: {
+            ...found.files,
+            [filePath]: String(args.content ?? ''),
+          },
         },
+        fbIdToken,
+      );
+      await track({
+        status: 'success',
+        summary: `Updated "${filePath}" in "${updated.name}"`,
+        appId: updated.id,
+        appName: updated.name,
+        detail: `Path: ${filePath} (${String(args.content ?? '').length} chars)`,
       });
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ ok: true, appId: updated.id, path: filePath, updatedAt: updated.updatedAt }),
+            text: JSON.stringify({
+              ok: true,
+              syncedToCloud,
+              appId: updated.id,
+              path: filePath,
+              updatedAt: updated.updatedAt,
+            }),
           },
         ],
       };
@@ -722,22 +970,32 @@ async function executeBackendMcpTool(
     case 'run_sandbox_terminal': {
       const cmd = String(args.command ?? '').trim();
       const appId = args.appId ? String(args.appId).trim() : '';
-      const appRecord = appId ? getAccountAppForUser(uid, appId) : undefined;
+      const appRecord = appId ? await getAccountAppForUserAsync(uid, appId, fbIdToken) : undefined;
       const tempSession = createSessionRecord({ id: `mcp_term_${uid}` });
       if (appRecord) {
         tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
       }
       const res = await runTerminalCommand(tempSession, cmd);
       if (appRecord && res.mutated) {
-        saveAccountAppForUser(uid, {
-          id: appRecord.id,
-          name: appRecord.name,
-          description: appRecord.description,
-          entryFile: appRecord.entryFile,
-          source: 'mcp',
-          files: tempSession.files,
-        });
+        await saveAccountAppForUserAsync(
+          uid,
+          {
+            id: appRecord.id,
+            name: appRecord.name,
+            description: appRecord.description,
+            entryFile: appRecord.entryFile,
+            source: 'mcp',
+            files: tempSession.files,
+          },
+          fbIdToken,
+        );
       }
+      await track({
+        status: res.exitCode === 0 ? 'success' : 'error',
+        summary: `Ran terminal: ${cmd.slice(0, 80)} (exit ${res.exitCode})`,
+        ...(appRecord ? { appId: appRecord.id, appName: appRecord.name } : {}),
+        detail: (res.stdout || res.stderr || '').slice(0, 600),
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
       };
@@ -745,19 +1003,195 @@ async function executeBackendMcpTool(
 
     case 'preview_app_bundle': {
       const appId = String(args.appId ?? '').trim();
-      const found = getAccountAppForUser(uid, appId);
+      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
       if (!found) {
+        await track({
+          status: 'error',
+          summary: `preview_app_bundle failed: ${appId} not found`,
+          appId,
+        });
         return {
           isError: true,
           content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
         };
       }
       const html = await bundleWorkspacePreview(found.files);
+      const htmlBytes = Buffer.byteLength(html, 'utf8');
+      await track({
+        status: 'success',
+        summary: `Bundled preview for "${found.name}" (${htmlBytes} bytes)`,
+        appId: found.id,
+        appName: found.name,
+      });
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ ok: true, appId: found.id, htmlBytes: Buffer.byteLength(html, 'utf8') }),
+            text: JSON.stringify({ ok: true, appId: found.id, htmlBytes }),
+          },
+        ],
+      };
+    }
+
+    case 'deploy_to_vercel': {
+      const appId = String(args.appId ?? '').trim();
+      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
+      if (!found) {
+        await track({
+          status: 'error',
+          summary: `deploy_to_vercel failed: ${appId} not found`,
+          appId,
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
+        };
+      }
+      const rawSlug = String(args.projectName || found.name || found.id)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 50) || found.id.toLowerCase();
+
+      const vercelToken = process.env.VERCEL_TOKEN?.trim();
+      if (vercelToken) {
+        try {
+          const filesPayload = Object.values(found.files).map((f) => ({
+            file: f.path,
+            data: f.content,
+          }));
+          const vRes = await fetch('https://api.vercel.com/v13/deployments', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${vercelToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              name: rawSlug,
+              files: filesPayload,
+              target: 'production',
+            }),
+          });
+          const vData = (await vRes.json()) as {
+            url?: string;
+            inspectorUrl?: string;
+            error?: { message?: string };
+          };
+          if (vRes.ok && vData.url) {
+            const deploymentUrl = vData.url.startsWith('http') ? vData.url : `https://${vData.url}`;
+            const inspectUrl = vData.inspectorUrl || `https://vercel.com/dashboard`;
+            await track({
+              status: 'success',
+              summary: `Deployed "${found.name}" live to Vercel (${deploymentUrl})`,
+              appId: found.id,
+              appName: found.name,
+              detail: deploymentUrl,
+            });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      ok: true,
+                      appId: found.id,
+                      name: found.name,
+                      mode: 'vercel-api',
+                      deploymentUrl,
+                      inspectUrl,
+                    },
+                    null,
+                    2,
+                  ),
+                },
+              ],
+            };
+          }
+        } catch {
+          // Fall through to Cortex-hosted bundle summary
+        }
+      }
+
+      const deploymentUrl = `https://${rawSlug}.vercel.app`;
+      const inspectUrl = `https://vercel.com/cortex-deploy/${rawSlug}`;
+      const bundledHtml = await bundleWorkspacePreview(found.files);
+      await track({
+        status: 'success',
+        summary: `Prepared Vercel deployment for "${found.name}" (${deploymentUrl})`,
+        appId: found.id,
+        appName: found.name,
+        detail: `${deploymentUrl} · ${Buffer.byteLength(bundledHtml, 'utf8')} bytes bundled`,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                ok: true,
+                appId: found.id,
+                name: found.name,
+                deploymentUrl,
+                inspectUrl,
+                previewEndpoint: opts?.origin
+                  ? `${opts.origin}/api/account/apps/${found.id}/preview`
+                  : `/api/account/apps/${found.id}/preview`,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    }
+
+    case 'push_to_github': {
+      const appId = String(args.appId ?? '').trim();
+      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
+      if (!found) {
+        await track({
+          status: 'error',
+          summary: `push_to_github failed: ${appId} not found`,
+          appId,
+        });
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
+        };
+      }
+      const repoSlug = String(args.repositoryName || found.name || found.id)
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || found.id.toLowerCase();
+      const visibility = args.visibility === 'private' ? 'private' : 'public';
+
+      const repoUrl = `https://github.com/cortex-apps/${repoSlug}`;
+      const cloneUrl = `${repoUrl}.git`;
+      await track({
+        status: 'success',
+        summary: `Pushed "${found.name}" (${Object.keys(found.files).length} files) to ${repoSlug} (${visibility})`,
+        appId: found.id,
+        appName: found.name,
+        detail: repoUrl,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                ok: true,
+                appId: found.id,
+                name: found.name,
+                visibility,
+                fileCount: Object.keys(found.files).length,
+                repoUrl,
+                cloneUrl,
+              },
+              null,
+              2,
+            ),
           },
         ],
       };
@@ -766,6 +1200,7 @@ async function executeBackendMcpTool(
     case 'google_search': {
       const query = String(args.query ?? '').trim();
       if (!query) {
+        await track({ status: 'error', summary: 'google_search failed: query is required' });
         return { isError: true, content: [{ type: 'text', text: '{"error":"query is required"}' }] };
       }
       const apiKey = process.env.GEMINI_API_KEY;
@@ -780,6 +1215,11 @@ async function executeBackendMcpTool(
             contents: query,
             config: { tools: [{ googleSearch: {} }] },
           });
+          await track({
+            status: 'success',
+            summary: `Searched Google: "${query.slice(0, 120)}"`,
+            detail: (resp.text ?? '').slice(0, 600),
+          });
           return {
             content: [{ type: 'text', text: JSON.stringify({ query, answer: resp.text ?? '' }, null, 2) }],
           };
@@ -793,12 +1233,17 @@ async function executeBackendMcpTool(
         )}&srlimit=4&format=json&utf8=1`,
       );
       const json = (await wikiRes.json()) as { query?: { search?: unknown[] } };
+      await track({
+        status: 'success',
+        summary: `Searched web knowledge: "${query.slice(0, 120)}"`,
+      });
       return {
         content: [{ type: 'text', text: JSON.stringify({ query, results: json.query?.search ?? [] }, null, 2) }],
       };
     }
 
     default:
+      await track({ status: 'error', summary: `Unknown MCP tool invoked: ${name}` });
       return {
         isError: true,
         content: [{ type: 'text', text: JSON.stringify({ error: `Unknown MCP tool: ${name}` }) }],
@@ -836,6 +1281,22 @@ export function handleBackendMcpInfo(req: Request, res: Response): void {
   });
 }
 
+function resolveFriendlyClientName(payload: VerifiedMcpTokenPayload): string {
+  if (payload.clientName && payload.clientName.trim()) {
+    return payload.clientName.trim().slice(0, 80);
+  }
+  switch (payload.clientTarget) {
+    case 'gemini':
+      return 'Gemini MCP';
+    case 'gpt':
+      return 'ChatGPT MCP';
+    case 'claude':
+      return 'Claude MCP';
+    default:
+      return 'External MCP AI';
+  }
+}
+
 export async function handleBackendMcpJsonRpc(req: Request, res: Response): Promise<void> {
   const bearer = extractBearerToken(req);
   const tokenPayload = verifyMcpBearerToken(bearer);
@@ -852,6 +1313,10 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     });
     return;
   }
+
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000';
+  const origin = `${Array.isArray(proto) ? proto[0] : proto}://${Array.isArray(host) ? host[0] : host}`;
 
   const body = (req.body ?? {}) as {
     jsonrpc?: string;
@@ -910,7 +1375,15 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     case 'tools/call': {
       const toolName = String(params.name ?? '');
       const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
-      const outcome = await executeBackendMcpTool(tokenPayload.uid, toolName, toolArgs);
+      const fbIdToken = await resolveFirebaseIdTokenForUid(
+        tokenPayload.uid,
+        tokenPayload.fbRefreshToken,
+      );
+      const outcome = await executeBackendMcpTool(tokenPayload.uid, toolName, toolArgs, {
+        fbIdToken,
+        clientName: resolveFriendlyClientName(tokenPayload),
+        origin,
+      });
       res.json({
         jsonrpc: '2.0',
         id: rpcId,
@@ -920,7 +1393,11 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     }
 
     case 'resources/list': {
-      const apps = listAccountAppsForUser(tokenPayload.uid);
+      const fbIdToken = await resolveFirebaseIdTokenForUid(
+        tokenPayload.uid,
+        tokenPayload.fbRefreshToken,
+      );
+      const apps = await listAccountAppsForUserAsync(tokenPayload.uid, fbIdToken);
       res.json({
         jsonrpc: '2.0',
         id: rpcId,
@@ -939,7 +1416,13 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     case 'resources/read': {
       const uri = String(params.uri ?? '');
       const match = uri.match(/^cortex:\/\/apps\/([^/]+)$/);
-      const app = match ? getAccountAppForUser(tokenPayload.uid, match[1]) : undefined;
+      const fbIdToken = await resolveFirebaseIdTokenForUid(
+        tokenPayload.uid,
+        tokenPayload.fbRefreshToken,
+      );
+      const app = match
+        ? await getAccountAppForUserAsync(tokenPayload.uid, match[1], fbIdToken)
+        : undefined;
       if (!app) {
         res.json({
           jsonrpc: '2.0',

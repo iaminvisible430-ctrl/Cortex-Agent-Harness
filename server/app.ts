@@ -32,16 +32,19 @@ import { runTerminalCommand } from './harness/terminal.ts';
 import {
   deleteAccountAppForUser,
   extractBearerToken,
-  getAccountAppForUser,
+  getAccountAppForUserAsync,
   handleBackendMcpInfo,
   handleBackendMcpJsonRpc,
-  listAccountAppsForUser,
+  listAccountAppsForUserAsync,
+  listMcpActivitiesForUserAsync,
   mintMcpBearerToken,
+  recordMcpActivityForUser,
   revokeMcpTokenId,
   syncAccountAppsFromClient,
   verifyFirebaseIdToken,
   type VerifiedAccountUser,
 } from './mcp/backend-mcp.ts';
+import { rememberUserFirebaseTokens } from './mcp/firestore-rest.ts';
 import {
   handleApproveAuthorizeRequest,
   handleAuthorizationServerMetadata,
@@ -226,6 +229,19 @@ export function createApiApp(): express.Express {
       },
     );
     upsertSession(session);
+    if (user) {
+      await recordMcpActivityForUser(
+        user.uid,
+        {
+          toolName: `${req.params.serverId}/${String(body.toolName ?? 'invoke')}`,
+          clientName: 'Cortex MCP Hub',
+          status: 'success',
+          summary: `Executed ${req.params.serverId} · ${String(body.toolName ?? '')}`,
+          detail: resultRaw.slice(0, 600),
+        },
+        extractBearerToken(req),
+      );
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(resultRaw);
@@ -233,6 +249,31 @@ export function createApiApp(): express.Express {
       parsed = { raw: resultRaw };
     }
     res.json({ result: parsed, files: session.files });
+  });
+
+  // Account Session Bridge & MCP Activities
+  app.post('/api/account/session-bridge', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { fbRefreshToken?: string };
+    rememberUserFirebaseTokens(user.uid, {
+      idToken: extractBearerToken(req),
+      refreshToken: typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined,
+    });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/account/mcp-activities', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const activities = await listMcpActivitiesForUserAsync(user.uid, extractBearerToken(req));
+    res.json({ activities });
   });
 
   // Account-bound MCP Auth Tokens & Saved Apps
@@ -245,6 +286,7 @@ export function createApiApp(): express.Express {
     const body = (req.body ?? {}) as {
       label?: string;
       clientTarget?: 'gemini' | 'gpt' | 'claude' | 'universal';
+      fbRefreshToken?: string;
     };
     const target =
       body.clientTarget === 'gemini' ||
@@ -256,6 +298,7 @@ export function createApiApp(): express.Express {
       user,
       String(body.label ?? `${target.toUpperCase()} MCP Token`),
       target,
+      body.fbRefreshToken,
     );
     res.status(201).json({ token, meta });
   });
@@ -276,7 +319,8 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    res.json({ apps: listAccountAppsForUser(user.uid) });
+    const apps = await listAccountAppsForUserAsync(user.uid, extractBearerToken(req));
+    res.json({ apps });
   });
 
   app.post('/api/account/apps/sync', async (req: Request, res: Response) => {
@@ -285,8 +329,10 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
+    const idToken = extractBearerToken(req);
     const body = (req.body ?? {}) as { apps?: AccountApp[] };
-    const merged = syncAccountAppsFromClient(user.uid, Array.isArray(body.apps) ? body.apps : []);
+    syncAccountAppsFromClient(user.uid, Array.isArray(body.apps) ? body.apps : []);
+    const merged = await listAccountAppsForUserAsync(user.uid, idToken);
     res.json({ apps: merged });
   });
 
@@ -306,7 +352,7 @@ export function createApiApp(): express.Express {
       res.status(401).send('Unauthorized');
       return;
     }
-    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, extractBearerToken(req));
     if (!appRecord) {
       res.status(404).send('App not found');
       return;
@@ -322,12 +368,48 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    const idToken = extractBearerToken(req);
+    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, idToken);
     if (!appRecord) {
       res.status(404).json({ error: 'App not found' });
       return;
     }
-    const projSlug = appRecord.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    const projSlug =
+      appRecord.name
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || appRecord.id.toLowerCase();
+
+    const vercelToken = process.env.VERCEL_TOKEN?.trim();
+    if (vercelToken) {
+      try {
+        const filesPayload = Object.values(appRecord.files).map((f) => ({
+          file: f.path,
+          data: f.content,
+        }));
+        const vRes = await fetch('https://api.vercel.com/v13/deployments', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${vercelToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ name: projSlug, files: filesPayload, target: 'production' }),
+        });
+        const vData = (await vRes.json()) as { url?: string; inspectorUrl?: string };
+        if (vRes.ok && vData.url) {
+          const deploymentUrl = vData.url.startsWith('http') ? vData.url : `https://${vData.url}`;
+          res.json({
+            ok: true,
+            deploymentUrl,
+            inspectUrl: vData.inspectorUrl || 'https://vercel.com/dashboard',
+          });
+          return;
+        }
+      } catch {
+        // Fall through to Cortex deploy link
+      }
+    }
+
     res.json({
       ok: true,
       deploymentUrl: `https://${projSlug}.vercel.app`,
@@ -341,12 +423,16 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const appRecord = getAccountAppForUser(user.uid, req.params.appId);
+    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, extractBearerToken(req));
     if (!appRecord) {
       res.status(404).json({ error: 'App not found' });
       return;
     }
-    const repoSlug = appRecord.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
+    const repoSlug =
+      appRecord.name
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || appRecord.id.toLowerCase();
     res.json({
       ok: true,
       repoUrl: `https://github.com/cortex-apps/${repoSlug}`,

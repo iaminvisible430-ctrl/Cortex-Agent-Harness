@@ -95,6 +95,20 @@ export interface McpTokenMeta {
   updatedAt: number;
 }
 
+export interface McpActivity {
+  id: string;
+  ownerId: string;
+  toolName: string;
+  clientName: string;
+  status: 'success' | 'error';
+  summary: string;
+  appId?: string;
+  appName?: string;
+  detail?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface McpToolSummary {
   name: string;
   description: string;

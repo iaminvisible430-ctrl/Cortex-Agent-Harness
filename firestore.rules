@@ -84,6 +84,41 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidMcpActivity(data, userId, activityId) {
+      return data.keys().hasAll(['id', 'ownerId', 'toolName', 'clientName', 'status', 'summary', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'toolName', 'clientName', 'status', 'summary', 'appId', 'appName', 'detail', 'createdAt', 'updatedAt'])
+        && data.id == activityId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.toolName is string && data.toolName.size() >= 1 && data.toolName.size() <= 80
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 80
+        && data.status in ['success', 'error']
+        && data.summary is string && data.summary.size() <= 400
+        && (!('appId' in data) || (data.appId is string && data.appId.size() <= 128))
+        && (!('appName' in data) || (data.appName is string && data.appName.size() <= 120))
+        && (!('detail' in data) || (data.detail is string && data.detail.size() <= 2000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceSession(data, userId, sessionId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'presetId', 'permissionPreset', 'model', 'messages', 'trajectory', 'files', 'disabledTools', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'presetId', 'permissionPreset', 'model', 'messages', 'trajectory', 'files', 'disabledTools', 'createdAt', 'updatedAt'])
+        && data.id == sessionId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.presetId in ['standard', 'ptc', 'minimal', 'cordis']
+        && data.permissionPreset in ['auto', 'ask-writes', 'read-only']
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && data.messages is list && data.messages.size() <= 100 && (data.messages.size() == 0 || data.messages[0] is map)
+        && data.trajectory is list && data.trajectory.size() <= 120 && (data.trajectory.size() == 0 || data.trajectory[0] is map)
+        && data.files is map && data.files.size() <= 50
+        && data.disabledTools is list && data.disabledTools.size() <= 50 && (data.disabledTools.size() == 0 || data.disabledTools[0] is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow create: if isValidId(userId) && isOwner(userId)
@@ -150,6 +185,40 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['value', 'pinned', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(memoryId) && isOwner(userId);
+      }
+
+      match /mcpActivities/{activityId} {
+        allow get: if isValidId(userId) && isValidId(activityId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(activityId) && isOwner(userId)
+          && isValidMcpActivity(incoming(), userId, activityId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(activityId) && isOwner(userId)
+          && isValidMcpActivity(incoming(), userId, activityId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'summary', 'detail', 'appId', 'appName', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(activityId) && isOwner(userId);
+      }
+
+      match /sessions/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(sessionId) && isOwner(userId)
+          && isValidWorkspaceSession(incoming(), userId, sessionId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(sessionId) && isOwner(userId)
+          && isValidWorkspaceSession(incoming(), userId, sessionId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'presetId', 'permissionPreset', 'model', 'messages', 'trajectory', 'files', 'disabledTools', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
       }
     }
   }

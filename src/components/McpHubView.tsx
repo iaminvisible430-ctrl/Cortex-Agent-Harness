@@ -22,7 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import type { AccountApp, McpServerDefinition, McpTokenMeta, SessionState } from '../../shared/types.ts';
+import type {
+  AccountApp,
+  McpActivity,
+  McpServerDefinition,
+  McpTokenMeta,
+  SessionState,
+} from '../../shared/types.ts';
 
 interface McpHubViewProps {
   session: SessionState;
@@ -30,6 +36,7 @@ interface McpHubViewProps {
   authLoading: boolean;
   mcpServers: McpServerDefinition[];
   accountApps: AccountApp[];
+  mcpActivities: McpActivity[];
   mcpTokens: McpTokenMeta[];
   newlyMintedToken: string | null;
   onSignIn: () => Promise<void>;
@@ -57,6 +64,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   authLoading,
   mcpServers,
   accountApps,
+  mcpActivities,
   mcpTokens,
   newlyMintedToken,
   onSignIn,
@@ -82,6 +90,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [toolOutput, setToolOutput] = useState<{ serverId: string; data: unknown } | null>(null);
   const [invokingServerId, setInvokingServerId] = useState<string | null>(null);
   const [previewApp, setPreviewApp] = useState<AccountApp | null>(null);
+  const [previewHtml, setPreviewHtml] = useState<string>('');
+  const [previewLoading, setPreviewLoading] = useState(false);
   const [deployResult, setDeployResult] = useState<{ appId: string; url: string; inspect: string } | null>(null);
   const [githubResult, setGithubResult] = useState<{ appId: string; url: string } | null>(null);
   const [deployingId, setDeployingId] = useState<string | null>(null);
@@ -89,6 +99,40 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
 
   const mcpEndpoint =
     typeof window !== 'undefined' ? `${window.location.origin}/api/mcp` : 'https://your-app/api/mcp';
+
+  const handleOpenPreview = async (app: AccountApp) => {
+    setPreviewApp(app);
+    setPreviewHtml('');
+    setPreviewLoading(true);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      if (token) {
+        const res = await fetch(`/api/account/apps/${encodeURIComponent(app.id)}/preview`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) {
+          setPreviewHtml(await res.text());
+          return;
+        }
+      }
+      // Fallback: bundle app files directly via session preview bundler
+      const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: app.files }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { html?: string };
+        setPreviewHtml(data.html || '<p style="padding:24px;font-family:sans-serif">Empty preview.</p>');
+      } else {
+        setPreviewHtml('<p style="padding:24px;font-family:sans-serif">Failed to load preview.</p>');
+      }
+    } catch {
+      setPreviewHtml('<p style="padding:24px;font-family:sans-serif">Preview error.</p>');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const handleDeployVercel = async (app: AccountApp) => {
     setDeployingId(app.id);
@@ -537,16 +581,73 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                     <div className="mt-2 font-mono text-[11px] text-slate-400 tabular-nums">
                       {Object.keys(app.files).length} files · entry: {app.entryFile}
                     </div>
+                    {deployResult?.appId === app.id && (
+                      <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-800 dark:border-sky-900/50 dark:bg-sky-950/30 dark:text-sky-200">
+                        Vercel:{' '}
+                        <a
+                          href={deployResult.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-mono underline"
+                        >
+                          {deployResult.url}
+                        </a>
+                      </div>
+                    )}
+                    {githubResult?.appId === app.id && (
+                      <div className="mt-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
+                        GitHub:{' '}
+                        <a
+                          href={githubResult.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-mono underline"
+                        >
+                          {githubResult.url}
+                        </a>
+                      </div>
+                    )}
                   </div>
-                  <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => void onOpenAppInWorkspace(app)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      <span>Open in Workspace</span>
-                    </button>
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void onOpenAppInWorkspace(app)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE]"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Open</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenPreview(app)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        title="Direct HTML/Vite/React Preview"
+                      >
+                        <Globe className="h-3 w-3 text-[#7C68EE]" />
+                        <span>Preview</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deployingId === app.id}
+                        onClick={() => void handleDeployVercel(app)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        title="Deploy to Vercel"
+                      >
+                        <Cloud className="h-3 w-3 text-sky-500" />
+                        <span>{deployingId === app.id ? '...' : 'Vercel'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={pushingId === app.id}
+                        onClick={() => void handlePushGithub(app)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        title="Push to GitHub"
+                      >
+                        <GitBranch className="h-3 w-3 text-emerald-500" />
+                        <span>{pushingId === app.id ? '...' : 'GitHub'}</span>
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => void onDeleteApp(app.id)}
@@ -561,6 +662,41 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           )}
         </section>
+
+        {/* Live MCP AI Activities Feed */}
+        {mcpActivities.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Recent MCP AI Activities ({mcpActivities.length})
+              </h2>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Auto-saved in real time
+              </span>
+            </div>
+            <div className="divide-y divide-slate-200 rounded-2xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-[#111827]">
+              {mcpActivities.slice(0, 12).map((act) => (
+                <div key={act.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {act.summary}
+                    </span>
+                    {act.detail && (
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {act.detail}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400 shrink-0">
+                    <span>{act.clientName}</span>
+                    <span>·</span>
+                    <span>{act.toolName}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {/* 16 MCP Servers Grid */}
         <section className="space-y-3">
@@ -738,11 +874,18 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
               </div>
             </div>
             <div className="flex-1 bg-white">
-              <iframe
-                src={`/api/account/apps/${previewApp.id}/preview`}
-                title={previewApp.name}
-                className="h-full w-full border-0"
-              />
+              {previewLoading ? (
+                <div className="flex h-full items-center justify-center text-sm text-slate-500">
+                  Bundling HTML / Vite / React preview...
+                </div>
+              ) : (
+                <iframe
+                  srcDoc={previewHtml}
+                  title={previewApp.name}
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
+                  className="h-full w-full border-0"
+                />
+              )}
             </div>
           </div>
         </div>

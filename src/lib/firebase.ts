@@ -15,15 +15,23 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
-  orderBy,
+  limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { AccountApp, McpTokenMeta, MemoryEntry } from '../../shared/types.ts';
+import type {
+  AccountApp,
+  McpActivity,
+  McpTokenMeta,
+  MemoryEntry,
+  SessionState,
+} from '../../shared/types.ts';
 
 export const OperationType = {
   CREATE: 'create',
@@ -104,6 +112,10 @@ export async function getCurrentIdToken(): Promise<string | null> {
   return auth.currentUser.getIdToken();
 }
 
+export function getCurrentRefreshToken(): string | undefined {
+  return auth.currentUser?.refreshToken || undefined;
+}
+
 function toMillis(ts: unknown): number {
   if (ts instanceof Timestamp) return ts.toMillis();
   if (typeof ts === 'number') return ts;
@@ -113,6 +125,23 @@ function toMillis(ts: unknown): number {
 function sanitizeDocId(raw: string): string {
   const clean = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
   return clean || `doc_${Date.now()}`;
+}
+
+function stripUndefined<T>(val: T): T {
+  if (val === null || val === undefined) return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out as T;
+  }
+  return val;
 }
 
 export async function upsertUserProfile(user: User): Promise<void> {
@@ -142,31 +171,49 @@ export async function upsertUserProfile(user: User): Promise<void> {
   }
 }
 
+function mapDocToAccountApp(id: string, data: Record<string, unknown>, fallbackUid: string): AccountApp {
+  return {
+    id: String(data.id ?? id),
+    ownerId: String(data.ownerId ?? fallbackUid),
+    name: String(data.name ?? 'Untitled App'),
+    description: String(data.description ?? ''),
+    entryFile: String(data.entryFile ?? 'index.html'),
+    source: (data.source as AccountApp['source']) || 'cortex',
+    files: (data.files as AccountApp['files']) ?? {},
+    createdAt: toMillis(data.createdAt),
+    updatedAt: toMillis(data.updatedAt),
+  };
+}
+
 export async function saveAccountAppToFirestore(uid: string, appRecord: AccountApp): Promise<void> {
   const cleanId = sanitizeDocId(appRecord.id);
   const path = `users/${uid}/apps/${cleanId}`;
   const ref = doc(db, 'users', uid, 'apps', cleanId);
+  const boundedFiles: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(appRecord.files ?? {}).slice(0, 50)) {
+    boundedFiles[k] = stripUndefined(v);
+  }
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
         id: cleanId,
         ownerId: uid,
-        name: appRecord.name.slice(0, 120),
-        description: appRecord.description.slice(0, 600),
-        entryFile: appRecord.entryFile.slice(0, 128),
+        name: (appRecord.name || 'Untitled App').slice(0, 120),
+        description: (appRecord.description || '').slice(0, 600),
+        entryFile: (appRecord.entryFile || 'index.html').slice(0, 128),
         source: appRecord.source,
-        files: appRecord.files,
+        files: boundedFiles,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
-        name: appRecord.name.slice(0, 120),
-        description: appRecord.description.slice(0, 600),
-        entryFile: appRecord.entryFile.slice(0, 128),
+        name: (appRecord.name || 'Untitled App').slice(0, 120),
+        description: (appRecord.description || '').slice(0, 600),
+        entryFile: (appRecord.entryFile || 'index.html').slice(0, 128),
         source: appRecord.source,
-        files: appRecord.files,
+        files: boundedFiles,
         updatedAt: serverTimestamp(),
       });
     }
@@ -178,25 +225,45 @@ export async function saveAccountAppToFirestore(uid: string, appRecord: AccountA
 export async function listAccountAppsFromFirestore(uid: string): Promise<AccountApp[]> {
   const path = `users/${uid}/apps`;
   try {
-    const q = query(collection(db, 'users', uid, 'apps'), orderBy('updatedAt', 'desc'));
+    const q = query(
+      collection(db, 'users', uid, 'apps'),
+      where('ownerId', '==', uid),
+      limit(50),
+    );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id ?? d.id),
-        ownerId: String(data.ownerId ?? uid),
-        name: String(data.name ?? 'Untitled App'),
-        description: String(data.description ?? ''),
-        entryFile: String(data.entryFile ?? 'index.html'),
-        source: (data.source as AccountApp['source']) || 'cortex',
-        files: (data.files as AccountApp['files']) ?? {},
-        createdAt: toMillis(data.createdAt),
-        updatedAt: toMillis(data.updatedAt),
-      };
-    });
+    return snap.docs
+      .map((d) => mapDocToAccountApp(d.id, d.data() as Record<string, unknown>, uid))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
+}
+
+export function subscribeToAccountApps(
+  uid: string,
+  onData: (apps: AccountApp[]) => void,
+  onError?: (err: Error) => void,
+): () => void {
+  const path = `users/${uid}/apps`;
+  const q = query(
+    collection(db, 'users', uid, 'apps'),
+    where('ownerId', '==', uid),
+    limit(50),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapDocToAccountApp(d.id, d.data() as Record<string, unknown>, uid))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(list);
+    },
+    (err) => {
+      if (onError) {
+        onError(new Error(`${path}: ${err.message}`));
+      }
+    },
+  );
 }
 
 export async function deleteAccountAppFromFirestore(uid: string, appId: string): Promise<void> {
@@ -206,6 +273,66 @@ export async function deleteAccountAppFromFirestore(uid: string, appId: string):
     await deleteDoc(doc(db, 'users', uid, 'apps', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+function mapDocToMcpActivity(id: string, data: Record<string, unknown>, fallbackUid: string): McpActivity {
+  return {
+    id: String(data.id ?? id),
+    ownerId: String(data.ownerId ?? fallbackUid),
+    toolName: String(data.toolName ?? 'unknown'),
+    clientName: String(data.clientName ?? 'External MCP AI'),
+    status: data.status === 'error' ? 'error' : 'success',
+    summary: String(data.summary ?? ''),
+    ...(data.appId ? { appId: String(data.appId) } : {}),
+    ...(data.appName ? { appName: String(data.appName) } : {}),
+    ...(data.detail ? { detail: String(data.detail) } : {}),
+    createdAt: toMillis(data.createdAt),
+    updatedAt: toMillis(data.updatedAt),
+  };
+}
+
+export function subscribeToMcpActivities(
+  uid: string,
+  onData: (activities: McpActivity[]) => void,
+  onError?: (err: Error) => void,
+): () => void {
+  const path = `users/${uid}/mcpActivities`;
+  const q = query(
+    collection(db, 'users', uid, 'mcpActivities'),
+    where('ownerId', '==', uid),
+    limit(60),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapDocToMcpActivity(d.id, d.data() as Record<string, unknown>, uid))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onData(list);
+    },
+    (err) => {
+      if (onError) {
+        onError(new Error(`${path}: ${err.message}`));
+      }
+    },
+  );
+}
+
+export async function listMcpActivitiesFromFirestore(uid: string): Promise<McpActivity[]> {
+  const path = `users/${uid}/mcpActivities`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'mcpActivities'),
+      where('ownerId', '==', uid),
+      limit(60),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapDocToMcpActivity(d.id, d.data() as Record<string, unknown>, uid))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
   }
 }
 
@@ -232,22 +359,28 @@ export async function saveMcpTokenMetaToFirestore(uid: string, meta: McpTokenMet
 export async function listMcpTokenMetasFromFirestore(uid: string): Promise<McpTokenMeta[]> {
   const path = `users/${uid}/mcpTokens`;
   try {
-    const q = query(collection(db, 'users', uid, 'mcpTokens'), orderBy('createdAt', 'desc'));
+    const q = query(
+      collection(db, 'users', uid, 'mcpTokens'),
+      where('ownerId', '==', uid),
+      limit(50),
+    );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id ?? d.id),
-        ownerId: String(data.ownerId ?? uid),
-        label: String(data.label ?? 'MCP Token'),
-        prefix: String(data.prefix ?? 'ctx_mcp_...'),
-        tokenHash: String(data.tokenHash ?? ''),
-        clientTarget: (data.clientTarget as McpTokenMeta['clientTarget']) || 'universal',
-        revoked: Boolean(data.revoked),
-        createdAt: toMillis(data.createdAt),
-        updatedAt: toMillis(data.updatedAt),
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id ?? d.id),
+          ownerId: String(data.ownerId ?? uid),
+          label: String(data.label ?? 'MCP Token'),
+          prefix: String(data.prefix ?? 'ctx_mcp_...'),
+          tokenHash: String(data.tokenHash ?? ''),
+          clientTarget: (data.clientTarget as McpTokenMeta['clientTarget']) || 'universal',
+          revoked: Boolean(data.revoked),
+          createdAt: toMillis(data.createdAt),
+          updatedAt: toMillis(data.updatedAt),
+        };
+      })
+      .sort((a, b) => b.createdAt - a.createdAt);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -297,7 +430,12 @@ export async function saveCloudMemoryToFirestore(uid: string, entry: MemoryEntry
 export async function listCloudMemoriesFromFirestore(uid: string): Promise<Record<string, MemoryEntry>> {
   const path = `users/${uid}/memories`;
   try {
-    const snap = await getDocs(collection(db, 'users', uid, 'memories'));
+    const q = query(
+      collection(db, 'users', uid, 'memories'),
+      where('ownerId', '==', uid),
+      limit(100),
+    );
+    const snap = await getDocs(q);
     const out: Record<string, MemoryEntry> = {};
     for (const d of snap.docs) {
       const data = d.data();
@@ -322,6 +460,154 @@ export async function deleteCloudMemoryFromFirestore(uid: string, key: string): 
   const path = `users/${uid}/memories/${cleanId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'memories', cleanId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function saveSessionToFirestore(uid: string, session: SessionState): Promise<void> {
+  const cleanId = sanitizeDocId(session.id);
+  const path = `users/${uid}/sessions/${cleanId}`;
+  const ref = doc(db, 'users', uid, 'sessions', cleanId);
+
+  const boundedMessages = (session.messages ?? []).slice(-80).map((m) =>
+    stripUndefined({
+      id: m.id,
+      role: m.role,
+      content: (m.content || '').slice(0, 16000),
+      ...(m.thinking ? { thinking: m.thinking.slice(0, 8000) } : {}),
+      ...(Array.isArray(m.toolCalls) ? { toolCalls: m.toolCalls.slice(0, 20) } : {}),
+      createdAt: m.createdAt,
+      turnNumber: m.turnNumber,
+      presetId: m.presetId,
+      ...(m.model ? { model: m.model } : {}),
+      ...(m.durationMs !== undefined ? { durationMs: m.durationMs } : {}),
+    }),
+  );
+
+  const boundedTrajectory = (session.trajectory ?? []).slice(-120).map((ev) =>
+    stripUndefined({
+      id: ev.id,
+      timestamp: ev.timestamp,
+      turn: ev.turn,
+      step: ev.step,
+      kind: ev.kind,
+      label: ev.label,
+      ...(ev.detail ? { detail: ev.detail.slice(0, 1000) } : {}),
+      ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+    }),
+  );
+
+  const boundedFiles: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(session.files ?? {}).slice(0, 50)) {
+    boundedFiles[k] = stripUndefined(v);
+  }
+
+  const boundedDisabledTools = (session.disabledTools ?? [])
+    .slice(0, 50)
+    .map((t) => String(t));
+
+  const title = (session.title || 'New chat').trim().slice(0, 120) || 'New chat';
+  const presetId =
+    session.presetId === 'ptc' || session.presetId === 'minimal' || session.presetId === 'cordis'
+      ? session.presetId
+      : 'standard';
+  const permissionPreset =
+    session.permissionPreset === 'ask-writes' || session.permissionPreset === 'read-only'
+      ? session.permissionPreset
+      : 'auto';
+  const model = (session.model || 'gemini-2.5-flash').slice(0, 80);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: cleanId,
+        ownerId: uid,
+        title,
+        presetId,
+        permissionPreset,
+        model,
+        messages: boundedMessages,
+        trajectory: boundedTrajectory,
+        files: boundedFiles,
+        disabledTools: boundedDisabledTools,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title,
+        presetId,
+        permissionPreset,
+        model,
+        messages: boundedMessages,
+        trajectory: boundedTrajectory,
+        files: boundedFiles,
+        disabledTools: boundedDisabledTools,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function listSessionsFromFirestore(uid: string): Promise<SessionState[]> {
+  const path = `users/${uid}/sessions`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'sessions'),
+      where('ownerId', '==', uid),
+      limit(25),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d): SessionState => {
+        const data = d.data();
+        return {
+          id: String(data.id ?? d.id),
+          title: String(data.title ?? 'New chat'),
+          presetId: (data.presetId as SessionState['presetId']) || 'standard',
+          permissionPreset: (data.permissionPreset as SessionState['permissionPreset']) || 'auto',
+          model: String(data.model ?? 'gemini-2.5-flash'),
+          createdAt: toMillis(data.createdAt),
+          updatedAt: toMillis(data.updatedAt),
+          messages: Array.isArray(data.messages) ? (data.messages as SessionState['messages']) : [],
+          files: (data.files as SessionState['files']) ?? {},
+          checkpoints: [],
+          todos: [],
+          plan: {
+            active: false,
+            title: '',
+            summary: '',
+            steps: [],
+            approved: false,
+            updatedAt: toMillis(data.updatedAt),
+          },
+          memory: {},
+          customPlugins: [],
+          plugins: [],
+          trajectory: Array.isArray(data.trajectory)
+            ? (data.trajectory as SessionState['trajectory'])
+            : [],
+          lastPromptAssembly: null,
+          disabledTools: Array.isArray(data.disabledTools)
+            ? (data.disabledTools as string[])
+            : [],
+        };
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function deleteSessionFromFirestore(uid: string, sessionId: string): Promise<void> {
+  const cleanId = sanitizeDocId(sessionId);
+  const path = `users/${uid}/sessions/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'sessions', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }

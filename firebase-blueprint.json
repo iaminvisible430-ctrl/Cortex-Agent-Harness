@@ -174,6 +174,126 @@
         }
       },
       "required": ["id", "ownerId", "key", "value", "pinned", "createdAt", "updatedAt"]
+    },
+    "McpActivity": {
+      "title": "MCP AI Activity",
+      "description": "Audit log entry of tool invocations performed by external MCP AI agents on the user account.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["success", "error"]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "appId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "appName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "toolName", "clientName", "status", "summary", "createdAt", "updatedAt"]
+    },
+    "WorkspaceSession": {
+      "title": "Workspace Session",
+      "description": "Persisted chat conversation, execution trajectory, and workspace snapshot belonging to the user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "presetId": {
+          "type": "string",
+          "enum": ["standard", "ptc", "minimal", "cordis"]
+        },
+        "permissionPreset": {
+          "type": "string",
+          "enum": ["auto", "ask-writes", "read-only"]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "messages": {
+          "type": "array",
+          "description": "Bounded recent conversation messages in the session."
+        },
+        "trajectory": {
+          "type": "array",
+          "description": "Bounded recent execution trajectory events."
+        },
+        "files": {
+          "type": "object",
+          "description": "Workspace files map."
+        },
+        "disabledTools": {
+          "type": "array",
+          "description": "Disabled tool names."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "presetId", "permissionPreset", "model", "messages", "trajectory", "files", "disabledTools", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -192,6 +312,14 @@
     "/users/{userId}/memories/{memoryId}": {
       "schema": { "$ref": "#/entities/CloudMemoryEntry" },
       "description": "Cloud-synced persistent AI memory entries for the user."
+    },
+    "/users/{userId}/mcpActivities/{activityId}": {
+      "schema": { "$ref": "#/entities/McpActivity" },
+      "description": "Auto-saved log of MCP AI tool activities performed on the user account."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSession" },
+      "description": "Cloud-synced chat sessions, workspace files, and execution trajectories."
     }
   }
 }

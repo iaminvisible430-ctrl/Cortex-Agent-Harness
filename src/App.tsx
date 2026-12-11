@@ -4,6 +4,7 @@ import type {
   AccountApp,
   AgentPresetId,
   CustomPluginSpec,
+  McpActivity,
   McpServerDefinition,
   McpTokenMeta,
   MemoryEntry,
@@ -29,17 +30,23 @@ import { TerminalView } from './components/TerminalView.tsx';
 import {
   deleteAccountAppFromFirestore,
   deleteCloudMemoryFromFirestore,
+  deleteSessionFromFirestore,
   getCurrentIdToken,
   googleSignIn,
   listAccountAppsFromFirestore,
   listCloudMemoriesFromFirestore,
+  listMcpActivitiesFromFirestore,
   listMcpTokenMetasFromFirestore,
+  listSessionsFromFirestore,
   logout,
   onAuthChanged,
   revokeMcpTokenMetaInFirestore,
   saveAccountAppToFirestore,
   saveCloudMemoryToFirestore,
   saveMcpTokenMetaToFirestore,
+  saveSessionToFirestore,
+  subscribeToAccountApps,
+  subscribeToMcpActivities,
   upsertUserProfile,
 } from './lib/firebase.ts';
 
@@ -48,6 +55,42 @@ const MEMORY_KEY = 'cortex_global_memory_v1';
 const PROMPTS_KEY = 'cortex_saved_prompts_v1';
 const USER_NAME_KEY = 'cortex_user_name_v1';
 const LOCAL_APPS_KEY = 'cortex_local_apps_v1';
+const MCP_ACTIVITIES_KEY = 'cortex_mcp_activities_v1';
+
+function mergeSessionsList(incoming: SessionState[], existing: SessionState[]): SessionState[] {
+  const byId = new Map<string, SessionState>();
+  for (const s of existing) {
+    if (s?.id) byId.set(s.id, s);
+  }
+  for (const s of incoming) {
+    if (!s?.id) continue;
+    const prev = byId.get(s.id);
+    if (!prev) {
+      byId.set(s.id, s);
+      continue;
+    }
+    const prevRichness = prev.messages.length + prev.trajectory.length + Object.keys(prev.files ?? {}).length;
+    const nextRichness = s.messages.length + s.trajectory.length + Object.keys(s.files ?? {}).length;
+    if (s.updatedAt > prev.updatedAt || (nextRichness > prevRichness && s.updatedAt >= prev.updatedAt - 2000)) {
+      byId.set(s.id, {
+        ...s,
+        checkpoints: s.checkpoints?.length ? s.checkpoints : prev.checkpoints ?? [],
+      });
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function mergeMcpActivitiesList(incoming: McpActivity[], existing: McpActivity[]): McpActivity[] {
+  const byId = new Map<string, McpActivity>();
+  for (const item of existing) {
+    if (item?.id) byId.set(item.id, item);
+  }
+  for (const item of incoming) {
+    if (item?.id) byId.set(item.id, item);
+  }
+  return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 80);
+}
 
 interface PendingApprovalItem {
   approvalId: string;
@@ -113,6 +156,14 @@ export default function App() {
     }
   });
   const [mcpTokens, setMcpTokens] = useState<McpTokenMeta[]>([]);
+  const [mcpActivities, setMcpActivities] = useState<McpActivity[]>(() => {
+    try {
+      const raw = localStorage.getItem(MCP_ACTIVITIES_KEY);
+      return raw ? (JSON.parse(raw) as McpActivity[]) : [];
+    } catch {
+      return [];
+    }
+  });
   const [newlyMintedToken, setNewlyMintedToken] = useState<string | null>(null);
   const [terminalLogs, setTerminalLogs] = useState<Record<string, TerminalEntry[]>>({});
 
@@ -124,6 +175,7 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const lastSavedSessionSigRef = useRef<Record<string, string>>({});
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -216,6 +268,14 @@ export default function App() {
     }
   }, [accountApps, authUser]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(MCP_ACTIVITIES_KEY, JSON.stringify(mcpActivities.slice(0, 60)));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [mcpActivities]);
+
   const refreshMcpServers = useCallback(async (sessionId?: string) => {
     const token = await getCurrentIdToken();
     const res = await fetch(
@@ -230,16 +290,66 @@ export default function App() {
     }
   }, []);
 
+  const refreshMcpActivities = useCallback(async (user?: User | null) => {
+    const targetUser = user ?? authUser;
+    if (!targetUser) return;
+    try {
+      const idToken = await targetUser.getIdToken();
+      const [fsActs, apiRes] = await Promise.all([
+        listMcpActivitiesFromFirestore(targetUser.uid).catch(() => [] as McpActivity[]),
+        fetch('/api/account/mcp-activities', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<{ activities?: McpActivity[] }>) : { activities: [] }))
+          .catch(() => ({ activities: [] as McpActivity[] })),
+      ]);
+      const combined = mergeMcpActivitiesList(fsActs, apiRes.activities ?? []);
+      setMcpActivities((prev) => mergeMcpActivitiesList(combined, prev));
+    } catch {
+      // Ignore transient activity sync errors
+    }
+  }, [authUser]);
+
   const syncAccountData = useCallback(async (user: User) => {
     try {
       await upsertUserProfile(user);
       const idToken = await user.getIdToken();
 
-      const [fsApps, fsTokens, fsMemories] = await Promise.all([
+      // Bridge user's Firebase tokens to the backend so MCP & serverless calls persist directly to Firestore
+      void fetch('/api/account/session-bridge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          fbRefreshToken: user.refreshToken || undefined,
+        }),
+      }).catch(() => {});
+
+      const [fsApps, fsTokens, fsMemories, fsActivities, fsSessions, serverActsRes] = await Promise.all([
         listAccountAppsFromFirestore(user.uid),
         listMcpTokenMetasFromFirestore(user.uid),
         listCloudMemoriesFromFirestore(user.uid),
+        listMcpActivitiesFromFirestore(user.uid).catch(() => [] as McpActivity[]),
+        listSessionsFromFirestore(user.uid).catch(() => [] as SessionState[]),
+        fetch('/api/account/mcp-activities', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<{ activities?: McpActivity[] }>) : { activities: [] }))
+          .catch(() => ({ activities: [] as McpActivity[] })),
       ]);
+
+      // Merge cloud sessions with local sessions so chat & trajectory history never disappears
+      if (fsSessions.length > 0) {
+        setSessions((prev) => mergeSessionsList(fsSessions, prev));
+      }
+
+      // Merge Firestore & server MCP activities
+      const combinedActs = mergeMcpActivitiesList(fsActivities, serverActsRes.activities ?? []);
+      if (combinedActs.length > 0) {
+        setMcpActivities((prev) => mergeMcpActivitiesList(combinedActs, prev));
+      }
 
       // Sync apps bidirectionally between Firestore and server /api/account/apps
       const syncRes = await fetch('/api/account/apps/sync', {
@@ -258,7 +368,7 @@ export default function App() {
         for (const app of synced.apps) {
           const existing = fsApps.find((f) => f.id === app.id);
           if (!fsIds.has(app.id) || (existing && app.updatedAt > existing.updatedAt)) {
-            await saveAccountAppToFirestore(user.uid, app);
+            await saveAccountAppToFirestore(user.uid, { ...app, ownerId: user.uid });
           }
         }
       } else {
@@ -303,6 +413,86 @@ export default function App() {
     });
     return unsub;
   }, [activeSessionId, isOAuthAuthorizeRoute, refreshMcpServers, syncAccountData, userName]);
+
+  // Real-time Firestore listeners so MCP AI apps and activities auto-appear immediately
+  useEffect(() => {
+    if (!authUser || isOAuthAuthorizeRoute) return;
+
+    const unsubApps = subscribeToAccountApps(
+      authUser.uid,
+      (fsApps) => {
+        setAccountApps((prev) => {
+          const byId = new Map<string, AccountApp>();
+          for (const a of prev) byId.set(a.id, a);
+          for (const a of fsApps) {
+            const cur = byId.get(a.id);
+            if (!cur || a.updatedAt >= cur.updatedAt) {
+              byId.set(a.id, a);
+            }
+          }
+          return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        });
+      },
+      (err) => {
+        console.error('Realtime apps subscription error:', err.message);
+      },
+    );
+
+    const unsubActs = subscribeToMcpActivities(
+      authUser.uid,
+      (fsActs) => {
+        setMcpActivities((prev) => mergeMcpActivitiesList(fsActs, prev));
+      },
+      (err) => {
+        console.error('Realtime MCP activities subscription error:', err.message);
+      },
+    );
+
+    const handleTabFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      void (async () => {
+        try {
+          const idToken = await authUser.getIdToken();
+          const [appsRes, actsRes] = await Promise.all([
+            fetch('/api/account/apps', { headers: { Authorization: `Bearer ${idToken}` } }),
+            fetch('/api/account/mcp-activities', { headers: { Authorization: `Bearer ${idToken}` } }),
+          ]);
+          if (appsRes.ok) {
+            const d = (await appsRes.json()) as { apps?: AccountApp[] };
+            if (Array.isArray(d.apps)) {
+              setAccountApps((prev) => {
+                const byId = new Map<string, AccountApp>();
+                for (const a of prev) byId.set(a.id, a);
+                for (const a of d.apps ?? []) {
+                  const cur = byId.get(a.id);
+                  if (!cur || a.updatedAt >= cur.updatedAt) byId.set(a.id, a);
+                }
+                return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+              });
+            }
+          }
+          if (actsRes.ok) {
+            const d = (await actsRes.json()) as { activities?: McpActivity[] };
+            if (Array.isArray(d.activities)) {
+              setMcpActivities((prev) => mergeMcpActivitiesList(d.activities ?? [], prev));
+            }
+          }
+        } catch {
+          // Ignore focus background sync errors
+        }
+      })();
+    };
+
+    window.addEventListener('focus', handleTabFocus);
+    document.addEventListener('visibilitychange', handleTabFocus);
+
+    return () => {
+      unsubApps();
+      unsubActs();
+      window.removeEventListener('focus', handleTabFocus);
+      document.removeEventListener('visibilitychange', handleTabFocus);
+    };
+  }, [authUser, isOAuthAuthorizeRoute]);
 
   useEffect(() => {
     if (isOAuthAuthorizeRoute) {
@@ -367,6 +557,37 @@ export default function App() {
     [sessions, activeSessionId],
   );
 
+  // Debounced auto-save of active session history (messages, trajectory, workspace files) to Firestore
+  useEffect(() => {
+    if (!authUser || !activeSession || isRunning || isOAuthAuthorizeRoute) return;
+    const hasContent =
+      activeSession.messages.length > 0 ||
+      activeSession.trajectory.length > 0 ||
+      Object.keys(activeSession.files ?? {}).length > 0;
+    if (!hasContent) return;
+
+    const sig = [
+      activeSession.title,
+      activeSession.presetId,
+      activeSession.permissionPreset,
+      activeSession.messages.length,
+      activeSession.trajectory.length,
+      Object.keys(activeSession.files ?? {}).length,
+      activeSession.updatedAt,
+    ].join('|');
+
+    if (lastSavedSessionSigRef.current[activeSession.id] === sig) return;
+
+    const timer = setTimeout(() => {
+      lastSavedSessionSigRef.current[activeSession.id] = sig;
+      void saveSessionToFirestore(authUser.uid, activeSession).catch((err) => {
+        console.error('Session auto-save failed:', err);
+      });
+    }, 1600);
+
+    return () => clearTimeout(timer);
+  }, [activeSession, authUser, isOAuthAuthorizeRoute, isRunning]);
+
   const replaceSession = useCallback((updated: SessionState) => {
     setSessions((prev) => {
       const idx = prev.findIndex((s) => s.id === updated.id);
@@ -421,6 +642,9 @@ export default function App() {
 
   const handleDeleteSession = async (id: string) => {
     await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+    if (authUser) {
+      void deleteSessionFromFirestore(authUser.uid, id);
+    }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== id);
       if (id === activeSessionId && remaining.length > 0) {
@@ -703,7 +927,11 @@ export default function App() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({ label, clientTarget }),
+      body: JSON.stringify({
+        label,
+        clientTarget,
+        fbRefreshToken: authUser.refreshToken || undefined,
+      }),
     });
     if (!res.ok) {
       const err = (await res.json()) as { error?: string };
@@ -941,6 +1169,9 @@ export default function App() {
               break;
             case 'turn/end':
               replaceSession(event.session);
+              if (authUser) {
+                void saveSessionToFirestore(authUser.uid, event.session).catch(() => {});
+              }
               break;
             case 'error':
               setErrorMessage(event.message);
@@ -1140,6 +1371,7 @@ export default function App() {
               authLoading={authLoading}
               mcpServers={mcpServers}
               accountApps={accountApps}
+              mcpActivities={mcpActivities}
               mcpTokens={mcpTokens}
               newlyMintedToken={newlyMintedToken}
               onSignIn={handleSignIn}
@@ -1181,7 +1413,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'history' && <HistoryView session={activeSession} />}
+          {activeTab === 'history' && (
+            <HistoryView
+              session={activeSession}
+              mcpActivities={mcpActivities}
+              onRefreshMcpActivities={() => refreshMcpActivities()}
+            />
+          )}
 
           {/* Mobile Thumb-Zone Bottom Tab Bar (hidden during active keyboard input & on desktop) */}
           {!mobileKeyboardActive && (
