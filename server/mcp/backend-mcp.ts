@@ -2,11 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import type { AccountApp, McpActivity, McpTokenMeta, WorkspaceFile } from '../../shared/types.ts';
-import { bundleWorkspacePreview } from '../harness/preview-bundler.ts';
-import { createSessionRecord } from '../harness/session-store.ts';
-import { runTerminalCommand } from '../harness/terminal.ts';
 import {
   listAccountAppsFromFirestoreRest,
   listMcpActivitiesFromFirestoreRest,
@@ -18,12 +14,12 @@ import {
   unsealFirebaseRefreshToken,
 } from './firestore-rest.ts';
 import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAccessToken } from './oauth.ts';
+import { resolveOrIssueClientSessionId } from './provider-oauth.ts';
 import {
-  deployAppToVercelReal,
-  getConnectedProviderTokenAsync,
-  getConnectedVercelCredentialsAsync,
-  pushAppToGithubReal,
-} from './provider-oauth.ts';
+  CORTEX_CORE_TOOLS,
+  executeCortexCoreTool,
+  type AppStorageDeps,
+} from './core/tool-registry.ts';
 
 export interface VerifiedAccountUser {
   uid: string;
@@ -669,618 +665,49 @@ export async function listMcpActivitiesForUserAsync(
   return sorted;
 }
 
-const BACKEND_MCP_TOOLS = [
-  {
-    name: 'create_app',
-    description:
-      'Create a new multi-file web application inside Cortex and persist it to the authenticated user account.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        name: { type: 'string', description: 'Human-readable application name.' },
-        description: { type: 'string', description: 'Summary of what the app does.' },
-        entryFile: { type: 'string', description: 'Optional entry file path (e.g. index.html or src/App.tsx).' },
-        files: {
-          type: 'object',
-          description: 'Map of relative file paths to full file contents.',
-          additionalProperties: { type: 'string' },
-        },
-      },
-      required: ['name', 'files'],
-    },
-  },
-  {
-    name: 'list_account_apps',
-    description: 'List all apps saved on the authenticated user Cortex account.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'read_account_app',
-    description: 'Read metadata and full source files of a saved Cortex account app by ID.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'ID of the saved app.' },
-      },
-      required: ['appId'],
-    },
-  },
-  {
-    name: 'patch_account_app_file',
-    description: 'Create or update a specific file inside an existing Cortex account app.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'ID of the saved app.' },
-        path: { type: 'string', description: 'File path inside the app.' },
-        content: { type: 'string', description: 'Updated file content.' },
-      },
-      required: ['appId', 'path', 'content'],
-    },
-  },
-  {
-    name: 'run_sandbox_terminal',
-    description: 'Execute a sandboxed POSIX/Node/esbuild command against an app workspace.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'Optional app ID to mount files from.' },
-        command: { type: 'string', description: 'Shell command to execute (e.g. ls, esbuild src/App.tsx, node -e ...).' },
-      },
-      required: ['command'],
-    },
-  },
-  {
-    name: 'preview_app_bundle',
-    description: 'Bundle an account app (HTML, Vite, or React) with esbuild and return preview diagnostics + HTML size.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'ID of the saved app.' },
-      },
-      required: ['appId'],
-    },
-  },
-  {
-    name: 'google_search',
-    description: 'Run a web search query via Cortex backend research.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Search query string.' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'deploy_to_vercel',
-    description: 'Deploy a saved account app (HTML, Vite, or React project) to Vercel and return a live production deployment URL.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'ID of the saved account app to deploy.' },
-        projectName: { type: 'string', description: 'Optional custom Vercel project name.' },
-      },
-      required: ['appId'],
-    },
-  },
-  {
-    name: 'push_to_github',
-    description: 'Create a GitHub repository for a saved account app and push all project files, returning a repository URL.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        appId: { type: 'string', description: 'ID of the saved account app to push.' },
-        repositoryName: { type: 'string', description: 'Optional GitHub repository name.' },
-        visibility: { type: 'string', description: 'Repository visibility: public or private (default public).' },
-      },
-      required: ['appId'],
-    },
-  },
-];
+export const BACKEND_MCP_TOOLS = CORTEX_CORE_TOOLS.map((t) => ({
+  name: t.name,
+  description: t.description,
+  inputSchema: t.inputSchema,
+}));
 
-async function executeBackendMcpTool(
+export const appStorageDeps: AppStorageDeps = {
+  listApps: listAccountAppsForUserAsync,
+  getApp: getAccountAppForUserAsync,
+  saveApp: saveAccountAppForUserAsync,
+  deleteApp: deleteAccountAppForUser,
+  trackActivity: async (uid, info, fbIdToken) => {
+    await recordMcpActivityForUser(uid, info, fbIdToken);
+  },
+};
+
+export async function executeBackendMcpTool(
   uid: string,
   name: string,
   args: Record<string, unknown>,
-  opts?: { fbIdToken?: string | null; clientName?: string; origin?: string },
+  opts?: {
+    fbIdToken?: string | null;
+    clientName?: string;
+    origin?: string;
+    clientSessionId?: string;
+    req?: Request;
+    correlationId?: string;
+  },
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
-  const fbIdToken = opts?.fbIdToken ?? null;
-  const clientName = opts?.clientName || 'External MCP AI';
-
-  const track = async (info: {
-    status: 'success' | 'error';
-    summary: string;
-    appId?: string;
-    appName?: string;
-    detail?: string;
-  }) => {
-    await recordMcpActivityForUser(
+  return executeCortexCoreTool(
+    {
       uid,
-      {
-        toolName: name,
-        clientName,
-        ...info,
-      },
-      fbIdToken,
-    );
-  };
-
-  switch (name) {
-    case 'create_app': {
-      const appName = String(args.name ?? '').trim();
-      const filesRaw = (args.files ?? {}) as Record<string, string>;
-      if (!appName || typeof filesRaw !== 'object' || Object.keys(filesRaw).length === 0) {
-        const errText = 'Both name and non-empty files map are required.';
-        await track({ status: 'error', summary: `create_app failed: ${errText}` });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: errText }) }],
-        };
-      }
-      const { app: saved, syncedToCloud } = await saveAccountAppForUserAsync(
-        uid,
-        {
-          name: appName,
-          description: String(args.description ?? `Created via ${clientName}`),
-          entryFile: args.entryFile ? String(args.entryFile) : undefined,
-          source: 'mcp',
-          files: filesRaw,
-        },
-        fbIdToken,
-      );
-      const fileKeys = Object.keys(saved.files);
-      await track({
-        status: 'success',
-        summary: `Created app "${saved.name}" (${fileKeys.length} files)`,
-        appId: saved.id,
-        appName: saved.name,
-        detail: `Files: ${fileKeys.slice(0, 8).join(', ')}`,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                syncedToCloud,
-                appId: saved.id,
-                name: saved.name,
-                entryFile: saved.entryFile,
-                fileCount: fileKeys.length,
-                files: fileKeys,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    }
-
-    case 'list_account_apps': {
-      const all = await listAccountAppsForUserAsync(uid, fbIdToken);
-      const apps = all.map((a) => ({
-        id: a.id,
-        name: a.name,
-        description: a.description,
-        source: a.source,
-        entryFile: a.entryFile,
-        fileCount: Object.keys(a.files).length,
-        updatedAt: a.updatedAt,
-      }));
-      await track({
-        status: 'success',
-        summary: `Listed ${apps.length} account apps`,
-        detail: apps.slice(0, 5).map((a) => `${a.name} (${a.id})`).join(', '),
-      });
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ count: apps.length, apps }, null, 2) }],
-      };
-    }
-
-    case 'read_account_app': {
-      const appId = String(args.appId ?? '').trim();
-      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
-      if (!found) {
-        await track({
-          status: 'error',
-          summary: `read_account_app failed: ${appId} not found`,
-          appId,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
-        };
-      }
-      await track({
-        status: 'success',
-        summary: `Read source of "${found.name}" (${Object.keys(found.files).length} files)`,
-        appId: found.id,
-        appName: found.name,
-      });
-      return {
-        content: [{ type: 'text', text: JSON.stringify(found, null, 2) }],
-      };
-    }
-
-    case 'patch_account_app_file': {
-      const appId = String(args.appId ?? '').trim();
-      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
-      if (!found) {
-        await track({
-          status: 'error',
-          summary: `patch_account_app_file failed: ${appId} not found`,
-          appId,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
-        };
-      }
-      const filePath = String(args.path ?? '').replace(/\\/g, '/').replace(/^\/+/, '').trim();
-      if (!filePath) {
-        await track({
-          status: 'error',
-          summary: `patch_account_app_file failed: invalid path`,
-          appId: found.id,
-          appName: found.name,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: 'Valid file path is required.' }) }],
-        };
-      }
-      const { app: updated, syncedToCloud } = await saveAccountAppForUserAsync(
-        uid,
-        {
-          id: found.id,
-          name: found.name,
-          description: found.description,
-          entryFile: found.entryFile,
-          source: 'mcp',
-          files: {
-            ...found.files,
-            [filePath]: String(args.content ?? ''),
-          },
-        },
-        fbIdToken,
-      );
-      await track({
-        status: 'success',
-        summary: `Updated "${filePath}" in "${updated.name}"`,
-        appId: updated.id,
-        appName: updated.name,
-        detail: `Path: ${filePath} (${String(args.content ?? '').length} chars)`,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              syncedToCloud,
-              appId: updated.id,
-              path: filePath,
-              updatedAt: updated.updatedAt,
-            }),
-          },
-        ],
-      };
-    }
-
-    case 'run_sandbox_terminal': {
-      const cmd = String(args.command ?? '').trim();
-      const appId = args.appId ? String(args.appId).trim() : '';
-      const appRecord = appId ? await getAccountAppForUserAsync(uid, appId, fbIdToken) : undefined;
-      const tempSession = createSessionRecord({ id: `mcp_term_${uid}` });
-      if (appRecord) {
-        tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
-      }
-      const res = await runTerminalCommand(tempSession, cmd);
-      if (appRecord && res.mutated) {
-        await saveAccountAppForUserAsync(
-          uid,
-          {
-            id: appRecord.id,
-            name: appRecord.name,
-            description: appRecord.description,
-            entryFile: appRecord.entryFile,
-            source: 'mcp',
-            files: tempSession.files,
-          },
-          fbIdToken,
-        );
-      }
-      await track({
-        status: res.exitCode === 0 ? 'success' : 'error',
-        summary: `Ran terminal: ${cmd.slice(0, 80)} (exit ${res.exitCode})`,
-        ...(appRecord ? { appId: appRecord.id, appName: appRecord.name } : {}),
-        detail: (res.stdout || res.stderr || '').slice(0, 600),
-      });
-      return {
-        content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
-      };
-    }
-
-    case 'preview_app_bundle': {
-      const appId = String(args.appId ?? '').trim();
-      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
-      if (!found) {
-        await track({
-          status: 'error',
-          summary: `preview_app_bundle failed: ${appId} not found`,
-          appId,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
-        };
-      }
-      const html = await bundleWorkspacePreview(found.files);
-      const htmlBytes = Buffer.byteLength(html, 'utf8');
-      await track({
-        status: 'success',
-        summary: `Bundled preview for "${found.name}" (${htmlBytes} bytes)`,
-        appId: found.id,
-        appName: found.name,
-      });
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({ ok: true, appId: found.id, htmlBytes }),
-          },
-        ],
-      };
-    }
-
-    case 'deploy_to_vercel': {
-      const appId = String(args.appId ?? '').trim();
-      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
-      if (!found) {
-        await track({
-          status: 'error',
-          summary: `deploy_to_vercel failed: ${appId} not found`,
-          appId,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
-        };
-      }
-
-      const vercelCreds = await getConnectedVercelCredentialsAsync({ uid, fbIdToken });
-      const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
-
-      if (!vercelToken) {
-        const msg =
-          'Vercel account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect Vercel before deploying.';
-        await track({
-          status: 'error',
-          summary: `deploy_to_vercel requires Vercel OAuth connection`,
-          appId: found.id,
-          appName: found.name,
-          detail: msg,
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                ok: false,
-                error: 'vercel_not_connected',
-                authRequired: true,
-                provider: 'vercel',
-                authorizePage: opts?.origin ? `${opts.origin}/oauth/authorize` : '/oauth/authorize',
-                message: msg,
-              }),
-            },
-          ],
-        };
-      }
-
-      try {
-        const deployed = await deployAppToVercelReal(
-          vercelToken,
-          found,
-          args.projectName ? String(args.projectName) : undefined,
-          vercelCreds?.teamId,
-        );
-        await track({
-          status: 'success',
-          summary: `Deployed "${found.name}" live to Vercel (${deployed.deploymentUrl})`,
-          appId: found.id,
-          appName: found.name,
-          detail: deployed.deploymentUrl,
-        });
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(
-                {
-                  ok: true,
-                  appId: found.id,
-                  name: found.name,
-                  ...deployed,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
-        await track({
-          status: 'error',
-          summary: `deploy_to_vercel failed for "${found.name}"`,
-          appId: found.id,
-          appName: found.name,
-          detail: msg,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: msg }) }],
-        };
-      }
-    }
-
-    case 'push_to_github': {
-      const appId = String(args.appId ?? '').trim();
-      const found = await getAccountAppForUserAsync(uid, appId, fbIdToken);
-      if (!found) {
-        await track({
-          status: 'error',
-          summary: `push_to_github failed: ${appId} not found`,
-          appId,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ error: `App not found: ${appId}` }) }],
-        };
-      }
-
-      const githubToken =
-        (await getConnectedProviderTokenAsync('github', { uid, fbIdToken })) ||
-        process.env['GITHUB_TOKEN']?.trim() ||
-        null;
-
-      if (!githubToken) {
-        const msg =
-          'GitHub account is not connected. Open Cortex MCP Hub or /oauth/authorize to connect GitHub via OAuth 2.0 + PKCE before pushing.';
-        await track({
-          status: 'error',
-          summary: `push_to_github requires GitHub OAuth connection`,
-          appId: found.id,
-          appName: found.name,
-          detail: msg,
-        });
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                ok: false,
-                error: 'github_not_connected',
-                authRequired: true,
-                provider: 'github',
-                authorizePage: opts?.origin ? `${opts.origin}/oauth/authorize` : '/oauth/authorize',
-                message: msg,
-              }),
-            },
-          ],
-        };
-      }
-
-      const visibility = args.visibility === 'private' ? 'private' : 'public';
-      try {
-        const pushed = await pushAppToGithubReal(
-          githubToken,
-          found,
-          args.repositoryName ? String(args.repositoryName) : undefined,
-          visibility,
-        );
-        await track({
-          status: 'success',
-          summary: `Pushed "${found.name}" (${pushed.fileCount} files) to ${pushed.repoUrl}`,
-          appId: found.id,
-          appName: found.name,
-          detail: pushed.repoUrl,
-        });
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify(
-                {
-                  ok: true,
-                  appId: found.id,
-                  name: found.name,
-                  visibility,
-                  ...pushed,
-                },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
-        await track({
-          status: 'error',
-          summary: `push_to_github failed for "${found.name}"`,
-          appId: found.id,
-          appName: found.name,
-          detail: msg,
-        });
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: msg }) }],
-        };
-      }
-    }
-
-    case 'google_search': {
-      const query = String(args.query ?? '').trim();
-      if (!query) {
-        await track({ status: 'error', summary: 'google_search failed: query is required' });
-        return { isError: true, content: [{ type: 'text', text: '{"error":"query is required"}' }] };
-      }
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (apiKey) {
-        try {
-          const ai = new GoogleGenAI({
-            apiKey,
-            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-          });
-          const resp = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: query,
-            config: { tools: [{ googleSearch: {} }] },
-          });
-          await track({
-            status: 'success',
-            summary: `Searched Google: "${query.slice(0, 120)}"`,
-            detail: (resp.text ?? '').slice(0, 600),
-          });
-          return {
-            content: [{ type: 'text', text: JSON.stringify({ query, answer: resp.text ?? '' }, null, 2) }],
-          };
-        } catch {
-          // Fall through to public Wikipedia query
-        }
-      }
-      const wikiRes = await fetch(
-        `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-          query,
-        )}&srlimit=4&format=json&utf8=1`,
-      );
-      const json = (await wikiRes.json()) as { query?: { search?: unknown[] } };
-      await track({
-        status: 'success',
-        summary: `Searched web knowledge: "${query.slice(0, 120)}"`,
-      });
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ query, results: json.query?.search ?? [] }, null, 2) }],
-      };
-    }
-
-    default:
-      await track({ status: 'error', summary: `Unknown MCP tool invoked: ${name}` });
-      return {
-        isError: true,
-        content: [{ type: 'text', text: JSON.stringify({ error: `Unknown MCP tool: ${name}` }) }],
-      };
-  }
+      name,
+      args,
+      fbIdToken: opts?.fbIdToken ?? null,
+      clientName: opts?.clientName || 'External MCP AI',
+      origin: opts?.origin,
+      clientSessionId: opts?.clientSessionId,
+      req: opts?.req,
+      correlationId: opts?.correlationId,
+    },
+    appStorageDeps,
+  );
 }
 
 export function handleBackendMcpInfo(req: Request, res: Response): void {
@@ -1304,11 +731,14 @@ export function handleBackendMcpInfo(req: Request, res: Response): void {
   const endpoint = `${origin}/api/mcp`;
   res.json({
     server: 'cortex-backend-mcp',
+    codename: 'Cortex Core',
+    version: '2.0.0',
     protocolVersion: '2024-11-05',
     transport: 'streamable-http-jsonrpc',
     endpoint,
     authentication: 'OAuth 2.1 (PKCE + Dynamic Client Registration) or Bearer <ctx_mcp_...>',
     oauthProtectedResourceMetadata: `${origin}/.well-known/oauth-protected-resource`,
+    toolCount: BACKEND_MCP_TOOLS.length,
     tools: BACKEND_MCP_TOOLS.map((t) => ({ name: t.name, description: t.description })),
   });
 }
@@ -1374,7 +804,7 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
           },
           serverInfo: {
             name: 'cortex-backend-mcp',
-            version: '1.0.0',
+            version: '2.0.0',
           },
         },
       });
@@ -1415,6 +845,8 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
         fbIdToken,
         clientName: resolveFriendlyClientName(tokenPayload),
         origin,
+        clientSessionId: resolveOrIssueClientSessionId(req),
+        req,
       });
       res.json({
         jsonrpc: '2.0',

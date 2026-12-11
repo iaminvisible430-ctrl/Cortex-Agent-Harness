@@ -313,3 +313,100 @@ export type StreamEvent =
   | { type: 'assistant/message'; message: ConversationMessage }
   | { type: 'turn/end'; session: SessionState; reason: 'completed' | 'aborted' | 'max_steps' | 'error' }
   | { type: 'error'; message: string };
+
+export type AiProviderId = 'gemini' | 'openai' | 'claude' | 'custom';
+
+export interface AiProviderPublicConfig {
+  provider: AiProviderId;
+  label: string;
+  configured: boolean;
+  isDefaultPlatform?: boolean;
+  baseUrl?: string;
+  model: string;
+  keyHint?: string;
+  verifiedAt?: number;
+  error?: string;
+}
+
+export interface AiProvidersStatus {
+  activeProvider: AiProviderId;
+  activeModel: string;
+  providers: Record<AiProviderId, AiProviderPublicConfig>;
+}
+
+export type ToolResultStatus = 'success' | 'partial' | 'error' | 'pending' | 'cancelled';
+
+export type ErrorCategory =
+  | 'validation'
+  | 'authentication'
+  | 'authorization'
+  | 'not_found'
+  | 'conflict'
+  | 'rate_limit'
+  | 'provider'
+  | 'runtime'
+  | 'build'
+  | 'deployment'
+  | 'security'
+  | 'timeout'
+  | 'internal';
+
+export interface CortexErrorObject {
+  code: string;
+  message: string;
+  category: ErrorCategory;
+  retryable: boolean;
+  details_redacted?: string;
+  suggested_resolution?: string;
+}
+
+export interface CortexToolResult<T = unknown> {
+  status: ToolResultStatus;
+  data?: T;
+  summary: string;
+  warnings?: string[];
+  errors?: CortexErrorObject[];
+  operation_id?: string;
+  next_actions?: string[];
+}
+
+export type ToolPermissionLevel =
+  | 'read'
+  | 'write_project'
+  | 'execute_safe_commands'
+  | 'manage_repository'
+  | 'manage_environment_metadata'
+  | 'write_secrets'
+  | 'deploy_preview'
+  | 'deploy_production'
+  | 'manage_domains'
+  | 'manage_database'
+  | 'admin';
+
+export interface CortexWorkflowStep {
+  index: number;
+  tool: string;
+  title: string;
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'awaiting_approval';
+  requiresApproval?: boolean;
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  summary?: string;
+  error?: string;
+}
+
+export interface CortexWorkflowRun {
+  workflow_id: string;
+  operation_id: string;
+  correlation_id: string;
+  name: string;
+  project_id?: string;
+  status: 'planned' | 'running' | 'awaiting_approval' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  dry_run: boolean;
+  steps: CortexWorkflowStep[];
+  createdAt: number;
+  updatedAt: number;
+  approval_id?: string;
+}
+
