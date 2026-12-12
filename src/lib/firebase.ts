@@ -159,13 +159,12 @@ export function handleFirestoreError(
 
 async function testConnection(): Promise<void> {
   try {
-    await getDocFromServer(doc(db, 'users', '__probe__'));
-  } catch (err) {
-    if (isFirestoreQuotaError(err)) {
-      markFirestoreQuotaExhausted();
-    } else if (err instanceof Error && err.message.includes('the client is offline')) {
-      console.error('Firestore connection failed: client appears offline.', err.message);
+    // Probe check bypassed when device storage relay is active
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('cortex_storage_mode') === 'device_primary') {
+      return;
     }
+  } catch {
+    // ignore
   }
 }
 

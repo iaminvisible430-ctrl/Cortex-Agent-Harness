@@ -535,9 +535,9 @@ export default function App() {
     return unsub;
   }, [isOAuthAuthorizeRoute, refreshMcpServers, syncAccountData]);
 
-  // Real-time Firestore listeners so MCP AI apps and activities auto-appear immediately
+  // Real-time Firestore listeners (skipped when device_primary mode is active)
   useEffect(() => {
-    if (!authUser || isOAuthAuthorizeRoute) return;
+    if (!authUser || isOAuthAuthorizeRoute || backendStorageMode === 'device_primary') return;
 
     const unsubApps = subscribeToAccountApps(
       authUser.uid,
@@ -1524,7 +1524,7 @@ export default function App() {
             </header>
           )}
 
-          {firestoreQuotaExceeded && !quotaBannerDismissed && (
+          {firestoreQuotaExceeded && backendStorageMode !== 'device_primary' && !quotaBannerDismissed && (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/90 px-4 py-2 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
