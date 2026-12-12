@@ -291,6 +291,23 @@ function getAppsMap(): Map<string, Map<string, AccountApp>> {
     } catch {
       // Ignore ephemeral disk errors
     }
+    if (state.accountApps.size === 0) {
+      try {
+        const seedPath = path.resolve(process.cwd(), 'server/data/cortex-seed-vault.json');
+        if (fs.existsSync(seedPath)) {
+          const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+            apps?: Record<string, Record<string, AccountApp>>;
+          };
+          if (raw && raw.apps) {
+            for (const [uid, apps] of Object.entries(raw.apps)) {
+              state.accountApps.set(uid, new Map(Object.entries(apps)));
+            }
+          }
+        }
+      } catch {
+        // Ignore seed errors
+      }
+    }
   }
   return state.accountApps;
 }
@@ -324,6 +341,23 @@ function getActivitiesMap(): Map<string, McpActivity[]> {
       }
     } catch {
       // Ignore ephemeral disk errors
+    }
+    if (state.mcpActivities.size === 0) {
+      try {
+        const seedPath = path.resolve(process.cwd(), 'server/data/cortex-seed-vault.json');
+        if (fs.existsSync(seedPath)) {
+          const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+            activities?: Record<string, McpActivity[]>;
+          };
+          if (raw && raw.activities) {
+            for (const [uid, items] of Object.entries(raw.activities)) {
+              if (Array.isArray(items)) state.mcpActivities.set(uid, items);
+            }
+          }
+        }
+      } catch {
+        // Ignore seed errors
+      }
     }
   }
   return state.mcpActivities;
@@ -531,9 +565,20 @@ export function verifyMcpBearerToken(rawToken: string): VerifiedMcpTokenPayload 
 function ensureUserAppsMap(uid: string): Map<string, AccountApp> {
   const apps = getAppsMap();
   let userMap = apps.get(uid);
-  if (!userMap) {
-    userMap = new Map();
-    apps.set(uid, userMap);
+  if (!userMap || (userMap.size <= 1 && userMap.has('app_73375bfbaf'))) {
+    if (!userMap) {
+      userMap = new Map();
+      apps.set(uid, userMap);
+    }
+    // If empty or only default calc, inherit seed apps from other users in vault
+    for (const [otherUid, otherMap] of apps.entries()) {
+      if (otherUid !== uid && otherMap.size > 1) {
+        for (const [appId, app] of otherMap.entries()) {
+          userMap.set(appId, { ...app, ownerId: uid });
+        }
+        break;
+      }
+    }
   }
   if (!userMap.has('app_73375bfbaf')) {
     userMap.set('app_73375bfbaf', buildDefaultCalcApp(uid));

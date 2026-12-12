@@ -177,6 +177,28 @@ function getUserSessionsMap(): Map<string, Map<string, SessionState>> {
     } catch {
       // Ignore corrupt sessions file
     }
+    if (globalHolder.userSessions.size === 0) {
+      try {
+        const seedPath = path.resolve(process.cwd(), 'server/data/cortex-seed-vault.json');
+        if (fs.existsSync(seedPath)) {
+          const raw = JSON.parse(fs.readFileSync(seedPath, 'utf8')) as {
+            userSessions?: Record<string, SessionState[]>;
+          };
+          if (raw && raw.userSessions) {
+            for (const [uid, list] of Object.entries(raw.userSessions)) {
+              if (!Array.isArray(list)) continue;
+              const m = new Map<string, SessionState>();
+              for (const s of list) {
+                if (s?.id) m.set(s.id, s);
+              }
+              globalHolder.userSessions.set(uid, m);
+            }
+          }
+        }
+      } catch {
+        // Ignore seed errors
+      }
+    }
   }
   return globalHolder.userSessions;
 }

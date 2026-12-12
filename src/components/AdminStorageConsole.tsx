@@ -1173,6 +1173,67 @@ export const AdminStorageConsole: React.FC<AdminStorageConsoleProps> = ({
                 <Upload className="h-3.5 w-3.5" />
                 <span>Restore From File</span>
               </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const text = JSON.stringify({
+                      format: 'cortex-device-database-v1',
+                      exportedAt: Date.now(),
+                      config,
+                      users: bundles,
+                    });
+                    await navigator.clipboard.writeText(text);
+                    setNotice(`Copied all projects and database data (${bundles.length} user(s)) to clipboard!`);
+                  } catch {
+                    setErrorText('Could not write to clipboard.');
+                  }
+                }}
+                disabled={bundles.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <span>Copy Data to Clipboard</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const text = await navigator.clipboard.readText();
+                    if (!text) {
+                      setErrorText('Clipboard is empty.');
+                      return;
+                    }
+                    const raw = JSON.parse(text) as {
+                      config?: AdminStorageConfig;
+                      users?: AdminUserBundle[];
+                    };
+                    const importedUsers = Array.isArray(raw.users) ? raw.users.filter((u) => u?.user?.uid) : [];
+                    if (importedUsers.length === 0) {
+                      setErrorText('No valid user records in clipboard data.');
+                      return;
+                    }
+                    await saveUserBundlesToDeviceDb(importedUsers);
+                    setBundles(importedUsers);
+                    const token = await authUser?.getIdToken();
+                    if (token) {
+                      await fetch('/api/admin/storage/push-all', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({ bundles: importedUsers }),
+                      }).catch(() => {});
+                    }
+                    setNotice(`Imported and restored ${importedUsers.length} user record(s) from clipboard!`);
+                  } catch {
+                    setErrorText('Could not parse JSON from clipboard.');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              >
+                <span>Paste &amp; Restore From Clipboard</span>
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"

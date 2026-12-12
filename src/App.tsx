@@ -255,6 +255,35 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const hasRealApps = accountApps.some((a) => a?.id && a.id !== 'app_73375bfbaf');
+    if (!hasRealApps) {
+      fetch('/seed-projects.json')
+        .then((res) => (res.ok ? (res.json() as Promise<{ apps?: AccountApp[] }>) : null))
+        .then((data) => {
+          if (data && Array.isArray(data.apps) && data.apps.length > 0) {
+            setAccountApps((prev) => {
+              const byId = new Map<string, AccountApp>();
+              for (const a of data.apps ?? []) {
+                if (a?.id) byId.set(a.id, a);
+              }
+              for (const a of prev) {
+                if (a?.id) byId.set(a.id, a);
+              }
+              const combined = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+              try {
+                localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(combined));
+              } catch {
+                // Ignore storage errors
+              }
+              return combined;
+            });
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     try {
       localStorage.setItem('cortex_theme', darkMode ? 'dark' : 'light');
