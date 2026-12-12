@@ -12,6 +12,8 @@ import {
   runTestsInApp,
 } from './runtime-qa-debug.ts';
 
+export { resolvePlaywrightChromium };
+
 // ============================================================================
 // Playwright Chromium Executable Discovery & Session Management
 // ============================================================================
@@ -143,8 +145,29 @@ export async function runPlaywrightAutomation(
   }
 
   const targetUrl = check.url.toString();
+  const remoteServiceUrl = (process.env.REMOTE_BROWSER_SERVICE_URL || process.env.PLAYWRIGHT_REMOTE_URL || '').replace(/\/+$/, '');
+
   const launch = await launchPlaywrightBrowser();
   if (!launch.browser) {
+    if (remoteServiceUrl) {
+      try {
+        const remoteRes = await fetch(`${remoteServiceUrl}/api/browser/run`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        if (remoteRes.ok) {
+          const remoteData = (await remoteRes.json()) as PlaywrightAutomationResult;
+          return {
+            ...remoteData,
+            note: `Executed via Google AI Studio Remote Browser Engine (${remoteServiceUrl})`,
+          };
+        }
+      } catch {
+        // Fall back to serverless HTTP engine if remote call fails
+      }
+    }
+
     // Graceful fallback for serverless environments (e.g. Vercel) without Chromium binary
     try {
       const res = await fetch(targetUrl, { headers: { 'User-Agent': 'Mozilla/5.0 Cortex-Inspector/2.1' } });

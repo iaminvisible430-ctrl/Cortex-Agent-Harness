@@ -73,6 +73,10 @@ import {
   testAiProviderConnection,
   PROVIDER_DEFAULTS,
 } from './harness/ai-providers.ts';
+import {
+  runPlaywrightAutomation,
+  resolvePlaywrightChromium,
+} from './mcp/core/autonomous-engineering.ts';
 import type { AiProviderId } from '../shared/types.ts';
 
 function ensureHydratedSession(
@@ -216,12 +220,54 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Remote Browser Service Endpoints (Accessible by external Vercel deployments)
+  app.get('/api/browser/health', applyMcpPublicCors, (_req: Request, res: Response) => {
+    const pw = resolvePlaywrightChromium();
+    res.json({
+      ok: pw.available,
+      mode: pw.mode,
+      executablePath: pw.executablePath,
+      runtime: 'Google AI Studio Container',
+    });
+  });
+
+  app.post('/api/browser/run', applyMcpPublicCors, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as {
+        url?: string;
+        action?: 'navigate' | 'inspect' | 'screenshot' | 'responsive' | 'interact' | 'console' | 'network' | 'user_journey';
+        selector?: string;
+        textInput?: string;
+        journey?: any[];
+        viewports?: any[];
+      };
+      if (!body.url) {
+        return res.status(400).json({ ok: false, error: 'url is required' });
+      }
+      const result = await runPlaywrightAutomation({
+        url: body.url,
+        action: body.action,
+        selector: body.selector,
+        textInput: body.textInput,
+        journey: body.journey,
+        viewports: body.viewports,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Playwright execution failed',
+      });
+    }
+  });
+
   // OAuth 2.1 Discovery & Endpoints (RFC 9728, RFC 8414, RFC 7591 + PKCE S256)
   app.use(
     [
       '/.well-known/*',
       '/api/mcp',
       '/api/oauth/*',
+      '/api/browser/*',
       '/oauth/register',
       '/oauth/token',
       '/oauth/revoke',
