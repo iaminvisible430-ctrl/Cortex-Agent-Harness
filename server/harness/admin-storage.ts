@@ -393,6 +393,8 @@ export async function notifyDeviceMutationAsync(
     timestamp: Date.now(),
   } as DeviceBackendMutation;
 
+  void forwardMutationToUpstreamBridge(mutation);
+
   if (!isLiveDeviceConnected()) {
     enqueuePendingMutation(mutation);
     return { deliveredToDevice: false, queued: true };
@@ -562,7 +564,14 @@ export async function listUserSessionsAsync(uid: string): Promise<SessionState[]
   if (shouldDeviceServeReads()) {
     await hydrateUserFromLiveDevice(uid);
   }
-  const inner = getUserSessionsMap().get(uid);
+  let inner = getUserSessionsMap().get(uid);
+  if (!inner || inner.size === 0) {
+    const upstream = await fetchUpstreamBridgeUserBundle(uid);
+    if (upstream && Array.isArray(upstream.sessions) && upstream.sessions.length > 0) {
+      await restoreUserBundleFromAdminDevice(upstream);
+      inner = getUserSessionsMap().get(uid);
+    }
+  }
   if (!inner) return [];
   return [...inner.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 30);
 }
@@ -829,14 +838,113 @@ export async function deleteManagedUserData(uid: string): Promise<boolean> {
   return true;
 }
 
-export function getAdminBridgeConfigInternal(): { url?: string; token?: string; storageMode: string } {
+export function getEffectiveBridgeConfig(): { url?: string; token?: string; storageMode: string } {
   const cfg = getAdminState().config;
-  const token = cfg.sealedRemoteBridgeToken
-    ? unsealSecretString(cfg.sealedRemoteBridgeToken) ?? undefined
-    : undefined;
+  const envUrl = typeof process !== 'undefined' ? process.env?.CORTEX_DEVICE_BRIDGE_URL?.trim() : undefined;
+  const envToken = typeof process !== 'undefined' ? process.env?.CORTEX_DEVICE_BRIDGE_TOKEN?.trim() : undefined;
+  const url = envUrl || cfg.remoteBridgeUrl;
+  const token =
+    envToken ||
+    (cfg.sealedRemoteBridgeToken ? unsealSecretString(cfg.sealedRemoteBridgeToken) ?? undefined : undefined);
   return {
-    url: cfg.remoteBridgeUrl,
+    url,
     token,
     storageMode: cfg.storageMode,
   };
+}
+
+export function isValidBridgeToken(token: string): boolean {
+  if (!token) return false;
+  const effective = getEffectiveBridgeConfig().token;
+  if (!effective) return false;
+  return token.trim() === effective.trim();
+}
+
+export function getSingleUserBundleForAdmin(uid: string): AdminUserBundle | null {
+  if (!uid) return null;
+  const state = getAdminState();
+  const allApps = getAllUserAppsSnapshotForAdmin();
+  const allActs = getAllUserActivitiesSnapshotForAdmin();
+  const sessionsMap = getUserSessionsMap();
+
+  const meta = state.users[uid];
+  const apps = allApps[uid] ?? [];
+  const activities = allActs[uid] ?? [];
+  const customMcps = listCustomMcpServersSync(uid);
+  const sessions = [...(sessionsMap.get(uid)?.values() ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const now = Date.now();
+  const userRec: AdminManagedUserRecord = {
+    uid,
+    email: meta?.email || (uid === 'local_workspace' ? 'local_workspace@device' : `${uid.slice(0, 10)}@user`),
+    displayName: meta?.displayName || (uid === 'local_workspace' ? 'Local Workspace' : 'Cortex User'),
+    ...(meta?.photoURL ? { photoURL: meta.photoURL } : {}),
+    firstSeenAt: meta?.firstSeenAt ?? now,
+    lastSeenAt: meta?.lastSeenAt ?? Math.max(apps[0]?.updatedAt ?? 0, activities[0]?.createdAt ?? 0, now),
+    suspended: Boolean(meta?.suspended),
+    ...(meta?.maxAppsOverride !== undefined ? { maxAppsOverride: meta.maxAppsOverride } : {}),
+    ...(meta?.notes ? { notes: meta.notes } : {}),
+    appCount: apps.length,
+    activityCount: activities.length,
+    customMcpCount: customMcps.length,
+    sessionCount: sessions.length,
+  };
+
+  return {
+    user: userRec,
+    apps,
+    activities,
+    customMcps,
+    sessions,
+    exportedAt: now,
+  };
+}
+
+export async function fetchUpstreamBridgeUserBundle(uid: string): Promise<AdminUserBundle | null> {
+  const { url, token } = getEffectiveBridgeConfig();
+  if (!url || !token) return null;
+  try {
+    const cleanUrl = url.replace(/\/+$/, '');
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    const res = await fetch(`${cleanUrl}/api/admin/storage/remote-bridge/user-bundle?uid=${encodeURIComponent(uid)}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { bundle?: AdminUserBundle };
+    return data.bundle ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function forwardMutationToUpstreamBridge(mutation: DeviceBackendMutation): Promise<boolean> {
+  const { url, token } = getEffectiveBridgeConfig();
+  if (!url || !token) return false;
+  try {
+    const cleanUrl = url.replace(/\/+$/, '');
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(`${cleanUrl}/api/admin/storage/remote-bridge/mutation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ mutation }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function getAdminBridgeConfigInternal(): { url?: string; token?: string; storageMode: string } {
+  return getEffectiveBridgeConfig();
 }

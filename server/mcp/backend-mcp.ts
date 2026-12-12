@@ -21,6 +21,7 @@ import {
   type AppStorageDeps,
 } from './core/tool-registry.ts';
 import {
+  fetchUpstreamBridgeUserBundle,
   hydrateUserFromLiveDevice,
   notifyDeviceMutation,
   notifyDeviceMutationAsync,
@@ -622,6 +623,15 @@ export async function listAccountAppsForUserAsync(
     await hydrateUserFromLiveDevice(uid);
   }
   const userMap = ensureUserAppsMap(uid);
+  if (userMap.size <= 1 && userMap.has('app_73375bfbaf')) {
+    const upstream = await fetchUpstreamBridgeUserBundle(uid);
+    if (upstream && Array.isArray(upstream.apps) && upstream.apps.length > 0) {
+      for (const app of upstream.apps) {
+        userMap.set(app.id, { ...app, ownerId: uid });
+      }
+      persistAppsMap();
+    }
+  }
   if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
     if (idToken) {
@@ -694,8 +704,9 @@ export function deleteAccountAppForUser(uid: string, appId: string): boolean {
 
 export function syncAccountAppsFromClient(uid: string, apps: AccountApp[]): AccountApp[] {
   const userMap = ensureUserAppsMap(uid);
-  for (const app of apps) {
-    if (!app?.id || app.ownerId !== uid) continue;
+  for (const rawApp of apps) {
+    if (!rawApp?.id) continue;
+    const app: AccountApp = { ...rawApp, ownerId: uid };
     const cur = userMap.get(app.id);
     if (!cur || app.updatedAt >= cur.updatedAt) {
       userMap.set(app.id, app);

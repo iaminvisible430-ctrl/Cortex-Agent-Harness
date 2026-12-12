@@ -336,14 +336,13 @@ export default function App() {
   }, [savedPrompts]);
 
   useEffect(() => {
-    if (!authUser) {
-      try {
-        localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(accountApps));
-      } catch {
-        // Ignore quota errors
-      }
+    if (accountApps.length === 0) return;
+    try {
+      localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(accountApps));
+    } catch {
+      // Ignore quota errors
     }
-  }, [accountApps, authUser]);
+  }, [accountApps]);
 
   useEffect(() => {
     try {
@@ -463,13 +462,18 @@ export default function App() {
       }
 
       // Sync apps bidirectionally between device-backed backend and client
+      const localNonDefaultApps = accountAppsRef.current.filter(
+        (a) => a && a.id && a.id !== 'app_73375bfbaf',
+      );
+      const appsToSend = localNonDefaultApps.length > 0 ? localNonDefaultApps : fsApps;
+
       const syncRes = await fetch('/api/account/apps/sync', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ apps: fsApps }),
+        body: JSON.stringify({ apps: appsToSend }),
       });
       if (syncRes.ok) {
         const synced = (await syncRes.json()) as {
@@ -479,10 +483,28 @@ export default function App() {
         if (synced.storageMode) {
           setBackendStorageMode(synced.storageMode);
         }
-        setAccountApps(synced.apps);
+        const mergedApps = new Map<string, AccountApp>();
+        for (const app of localNonDefaultApps) {
+          if (app?.id) mergedApps.set(app.id, app);
+        }
+        for (const app of synced.apps ?? []) {
+          if (app?.id) {
+            const existing = mergedApps.get(app.id);
+            if (!existing || app.updatedAt >= existing.updatedAt) {
+              mergedApps.set(app.id, app);
+            }
+          }
+        }
+        const finalApps = [...mergedApps.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+        setAccountApps(finalApps);
+        try {
+          localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(finalApps));
+        } catch {
+          // Ignore
+        }
         if (activeMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
           const fsById = new Map(fsApps.map((a) => [a.id, a]));
-          for (const app of synced.apps) {
+          for (const app of finalApps) {
             const existing = fsById.get(app.id);
             const changed =
               !existing ||
@@ -496,7 +518,8 @@ export default function App() {
           }
         }
       } else {
-        setAccountApps(fsApps);
+        const fallback = localNonDefaultApps.length > 0 ? localNonDefaultApps : fsApps;
+        setAccountApps(fallback);
       }
 
       setMcpTokens(fsTokens);

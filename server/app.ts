@@ -87,7 +87,13 @@ import {
   runPlaywrightAutomation,
   resolvePlaywrightChromium,
 } from './mcp/core/autonomous-engineering.ts';
-import type { AdminStorageConfig, AdminUserBundle, AiProviderId, DeviceRelayCommand } from '../shared/types.ts';
+import type {
+  AdminStorageConfig,
+  AdminUserBundle,
+  AiProviderId,
+  DeviceBackendMutation,
+  DeviceRelayCommand,
+} from '../shared/types.ts';
 import {
   ackPendingDeviceMutations,
   checkUserWriteAllowed,
@@ -95,11 +101,14 @@ import {
   deleteUserSessionAsync,
   getLiveDeviceStatus,
   getPublicAdminStorageConfig,
+  getSingleUserBundleForAdmin,
   hydrateAdminStorageFromCloud,
   isAuthorizedAdminUser,
   isLiveDeviceConnected,
+  isValidBridgeToken,
   listAllManagedUsersExport,
   listUserSessionsAsync,
+  notifyDeviceMutation,
   recordManagedUserLogin,
   registerLiveDeviceConnection,
   resolveDeviceRelayReply,
@@ -897,6 +906,65 @@ export function createApiApp(): express.Express {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate token.' });
     }
+  });
+
+  // Cross-deployment Remote Bridge endpoints (e.g. Vercel reading from AI Studio preview or vice-versa)
+  app.get('/api/admin/storage/remote-bridge/user-bundle', applyMcpPublicCors, async (req: Request, res: Response) => {
+    const bearer = extractBearerToken(req);
+    const validToken = isValidBridgeToken(bearer);
+    let isAuthorized = validToken;
+    if (!isAuthorized) {
+      const user = await resolveOptionalAccountUser(req);
+      isAuthorized = isAuthorizedAdminUser(user);
+    }
+    if (!isAuthorized) {
+      res.status(403).json({ error: 'Unauthorized remote bridge access.' });
+      return;
+    }
+    const uid = String(req.query.uid || '').trim();
+    if (!uid) {
+      res.status(400).json({ error: 'UID is required.' });
+      return;
+    }
+    const bundle = getSingleUserBundleForAdmin(uid);
+    res.json({ ok: true, bundle });
+  });
+
+  app.get('/api/admin/storage/remote-bridge/export-all', applyMcpPublicCors, async (req: Request, res: Response) => {
+    const bearer = extractBearerToken(req);
+    const validToken = isValidBridgeToken(bearer);
+    let isAuthorized = validToken;
+    if (!isAuthorized) {
+      const user = await resolveOptionalAccountUser(req);
+      isAuthorized = isAuthorizedAdminUser(user);
+    }
+    if (!isAuthorized) {
+      res.status(403).json({ error: 'Unauthorized remote bridge access.' });
+      return;
+    }
+    const exported = await listAllManagedUsersExport();
+    res.json({ ok: true, ...exported });
+  });
+
+  app.post('/api/admin/storage/remote-bridge/mutation', applyMcpPublicCors, async (req: Request, res: Response) => {
+    const bearer = extractBearerToken(req);
+    const validToken = isValidBridgeToken(bearer);
+    let isAuthorized = validToken;
+    if (!isAuthorized) {
+      const user = await resolveOptionalAccountUser(req);
+      isAuthorized = isAuthorizedAdminUser(user);
+    }
+    if (!isAuthorized) {
+      res.status(403).json({ error: 'Unauthorized remote bridge access.' });
+      return;
+    }
+    const body = (req.body ?? {}) as { mutation?: DeviceBackendMutation };
+    if (!body.mutation?.uid) {
+      res.status(400).json({ error: 'Valid mutation is required.' });
+      return;
+    }
+    notifyDeviceMutation(body.mutation);
+    res.json({ ok: true });
   });
 
   app.post('/api/admin/storage/push-user', async (req: Request, res: Response) => {
