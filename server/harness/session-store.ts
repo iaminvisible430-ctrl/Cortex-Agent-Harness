@@ -7,6 +7,39 @@ import { createEmptyWorkspace } from './presets.ts';
 const sessions = new Map<string, SessionState>();
 const globalMemory = new Map<string, MemoryEntry>();
 const MEMORY_FILE_PATH = path.join('/tmp', 'cortex-global-memory.json');
+const SESSIONS_DISK_PATH = path.join('/tmp', 'cortex-sessions-disk.json');
+
+function loadSessionsFromDisk(): void {
+  try {
+    if (fs.existsSync(SESSIONS_DISK_PATH)) {
+      const raw = fs.readFileSync(SESSIONS_DISK_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as SessionState[];
+      if (Array.isArray(parsed)) {
+        for (const s of parsed) {
+          if (s?.id) {
+            sessions.set(s.id, {
+              ...s,
+              checkpoints: s.checkpoints ?? [],
+              messages: Array.isArray(s.messages) ? s.messages : [],
+              files: s.files && typeof s.files === 'object' ? s.files : createEmptyWorkspace(),
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore ephemeral disk errors
+  }
+}
+
+function persistSessionsToDisk(): void {
+  try {
+    const list = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100);
+    fs.writeFileSync(SESSIONS_DISK_PATH, JSON.stringify(list, null, 2), 'utf8');
+  } catch {
+    // Ignore read-only environments
+  }
+}
 
 function loadGlobalMemoryFromDisk(): void {
   try {
@@ -33,6 +66,7 @@ function persistGlobalMemoryToDisk(): void {
   }
 }
 
+loadSessionsFromDisk();
 loadGlobalMemoryFromDisk();
 
 export function getGlobalMemory(): Record<string, MemoryEntry> {
@@ -112,6 +146,7 @@ export function createSessionRecord(options?: {
     disabledTools: [],
   };
   sessions.set(id, session);
+  persistSessionsToDisk();
   return session;
 }
 
@@ -122,6 +157,7 @@ export function getSession(id: string): SessionState | undefined {
 export function upsertSession(session: SessionState): SessionState {
   session.updatedAt = Date.now();
   sessions.set(session.id, session);
+  persistSessionsToDisk();
   return session;
 }
 
@@ -138,5 +174,7 @@ export function listSessions(): SessionState[] {
 }
 
 export function deleteSession(id: string): boolean {
-  return sessions.delete(id);
+  const ok = sessions.delete(id);
+  if (ok) persistSessionsToDisk();
+  return ok;
 }

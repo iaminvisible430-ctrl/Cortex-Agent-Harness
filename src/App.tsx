@@ -158,7 +158,20 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(false);
 
   const [presets, setPresets] = useState<PresetDefinition[]>([]);
-  const [sessions, setSessions] = useState<SessionState[]>([]);
+  const [sessions, setSessions] = useState<SessionState[]>(() => {
+    try {
+      const raw = localStorage.getItem(SESSIONS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as SessionState[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore parse error
+    }
+    return [];
+  });
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [globalMemory, setGlobalMemory] = useState<Record<string, MemoryEntry>>(() => {
     try {
@@ -640,14 +653,8 @@ export default function App() {
           const cachedRaw = localStorage.getItem(SESSIONS_KEY);
           if (cachedRaw) {
             const cached = JSON.parse(cachedRaw) as SessionState[];
-            if (
-              Array.isArray(cached) &&
-              cached.length > 0 &&
-              loadedSessions.length <= 1 &&
-              loadedSessions[0]?.messages.length === 0 &&
-              Object.keys(loadedSessions[0]?.files ?? {}).length === 0
-            ) {
-              loadedSessions = cached;
+            if (Array.isArray(cached) && cached.length > 0) {
+              loadedSessions = mergeSessionsList(loadedSessions, cached);
             }
           }
         } catch {
