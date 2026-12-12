@@ -149,6 +149,31 @@ export interface McpToolSummary {
   description: string;
 }
 
+export type CustomMcpAuthMethod =
+  | 'pkce'
+  | 'client_credentials'
+  | 'bearer'
+  | 'api_key'
+  | 'none';
+
+export interface CustomMcpServerInput {
+  name: string;
+  endpointUrl: string;
+  description?: string;
+  category?: string;
+  logoId?: string;
+  logoUrl?: string;
+  authMethod: CustomMcpAuthMethod;
+  clientId?: string;
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  scopes?: string;
+  bearerToken?: string;
+  clientSecret?: string;
+  apiKeyHeader?: string;
+  apiKeyValue?: string;
+}
+
 export interface McpServerDefinition {
   id: string;
   name: string;
@@ -159,6 +184,19 @@ export interface McpServerDefinition {
   requiresSignIn: boolean;
   connected: boolean;
   tools: McpToolSummary[];
+  isCustom?: boolean;
+  endpointUrl?: string;
+  logoId?: string;
+  logoUrl?: string;
+  customAuthMethod?: CustomMcpAuthMethod;
+  clientId?: string;
+  authorizationUrl?: string;
+  tokenUrl?: string;
+  scopes?: string;
+  hasSecret?: boolean;
+  secretHint?: string;
+  pkceAuthorized?: boolean;
+  lastError?: string;
 }
 
 export interface TerminalEntry {
@@ -408,5 +446,149 @@ export interface CortexWorkflowRun {
   createdAt: number;
   updatedAt: number;
   approval_id?: string;
+}
+
+export type AdminStorageMode = 'device_primary' | 'dual_sync' | 'device_backup_only';
+
+export interface AdminStorageConfig {
+  storageMode: AdminStorageMode;
+  autoSyncIntervalSec: number;
+  allowNewUsers: boolean;
+  defaultUserMaxApps: number;
+  deviceNodeLabel: string;
+  lastDeviceSyncAt?: number;
+  remoteBridgeUrl?: string;
+  remoteBridgeHasToken?: boolean;
+}
+
+export interface AdminManagedUserRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  suspended?: boolean;
+  maxAppsOverride?: number;
+  notes?: string;
+  appCount: number;
+  activityCount: number;
+  customMcpCount: number;
+  sessionCount?: number;
+}
+
+export interface AdminUserBundle {
+  user: AdminManagedUserRecord;
+  apps: AccountApp[];
+  activities: McpActivity[];
+  customMcps: McpServerDefinition[];
+  sessions?: SessionState[];
+  exportedAt: number;
+}
+
+export type DeviceBackendMutation =
+  | {
+      id: string;
+      timestamp: number;
+      type: 'upsert_user_meta';
+      uid: string;
+      user: Partial<AdminManagedUserRecord>;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'upsert_app';
+      uid: string;
+      app: AccountApp;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'delete_app';
+      uid: string;
+      appId: string;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'append_activity';
+      uid: string;
+      activity: McpActivity;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'save_custom_mcps';
+      uid: string;
+      customMcps: McpServerDefinition[];
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'upsert_session';
+      uid: string;
+      session: SessionState;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'delete_session';
+      uid: string;
+      sessionId: string;
+    }
+  | {
+      id: string;
+      timestamp: number;
+      type: 'delete_user';
+      uid: string;
+    };
+
+export type DeviceBackendMutationInput = DeviceBackendMutation extends infer T
+  ? T extends DeviceBackendMutation
+    ? Omit<T, 'id' | 'timestamp'>
+    : never
+  : never;
+
+export type DeviceRelayCommand =
+  | {
+      reqId: string;
+      type: 'hello';
+      pendingMutations: DeviceBackendMutation[];
+      config: AdminStorageConfig;
+      hydrateRequested: boolean;
+    }
+  | {
+      reqId: string;
+      type: 'write_mutation';
+      mutation: DeviceBackendMutation;
+    }
+  | {
+      reqId: string;
+      type: 'read_user_bundle';
+      uid: string;
+    }
+  | {
+      reqId: string;
+      type: 'read_all_bundles';
+    };
+
+export interface DeviceBackendIoEvent {
+  id: string;
+  timestamp: number;
+  op: 'read' | 'write' | 'delete' | 'sync';
+  target: string;
+  detail: string;
+  status: 'ok' | 'queued' | 'error';
+}
+
+export interface DeviceLiveStatus {
+  online: boolean;
+  deviceLabel: string;
+  connectedAt?: number;
+  lastHeartbeatAt?: number;
+  readsServed: number;
+  writesSaved: number;
+  pendingQueueLength: number;
+  storageMode: AdminStorageMode;
 }
 

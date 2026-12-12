@@ -6,11 +6,9 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Cloud,
   Copy,
   ExternalLink,
   FolderGit2,
-  GitBranch,
   KeyRound,
   Lock,
   LogIn,
@@ -20,6 +18,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { CortexLogoMark } from './CortexOrb.tsx';
+import { McpAppIcon } from './McpAppIcons.tsx';
 import { useProviderOAuth } from '../lib/oauthPopup.ts';
 import type { OAuthProviderId } from '../../shared/types.ts';
 
@@ -195,7 +194,6 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   const renderProviderCard = (provider: OAuthProviderId) => {
     const info = provider === 'github' ? providerStatus?.github : providerStatus?.vercel;
     const title = provider === 'github' ? 'GitHub' : 'Vercel';
-    const Icon = provider === 'github' ? GitBranch : Cloud;
     const isConnecting = loadingProvider === provider;
     const isTokenMode = provider === 'vercel' && info?.authMode !== 'integration';
     const callbackUrl =
@@ -228,13 +226,7 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
       >
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800">
-              <Icon
-                className={`h-4 w-4 ${
-                  provider === 'github' ? 'text-emerald-600 dark:text-emerald-400' : 'text-sky-600 dark:text-sky-400'
-                }`}
-              />
-            </div>
+            <McpAppIcon id={provider} size="sm" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white">
                 <span>{provider === 'github' ? 'GitHub OAuth 2.0' : 'Vercel Deployment'}</span>

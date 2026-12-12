@@ -15,6 +15,7 @@ import {
   Globe,
   HelpCircle,
   Image as ImageIcon,
+  KeyRound,
   Lightbulb,
   Link2,
   ListTodo,
@@ -40,9 +41,11 @@ import type {
   SessionState,
   ToolCallRecord,
 } from '../../shared/types.ts';
+import { getCurrentIdToken } from '../lib/firebase.ts';
 import { splitThinkingContent } from '../lib/thinking.ts';
 import { CortexLogoMark, CortexOrb } from './CortexOrb.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
+import { McpAppIcon } from './McpAppIcons.tsx';
 import type { SidebarTab } from './Sidebar.tsx';
 import { ThinkingBlock } from './ThinkingBlock.tsx';
 
@@ -262,6 +265,27 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   const [previewHtml, setPreviewHtml] = useState('');
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [attachedNotice, setAttachedNotice] = useState<string | null>(null);
+  const [mcpPopupVisible, setMcpPopupVisible] = useState(true);
+  const [byokExpanded, setByokExpanded] = useState(false);
+  const [byokProvider, setByokProvider] = useState<'gemini' | 'openai' | 'claude' | 'custom'>('gemini');
+  const [byokVault, setByokVault] = useState<{
+    activeProvider: string;
+    providers: Record<
+      string,
+      { provider: string; label: string; configured: boolean; model: string; keyHint?: string; baseUrl?: string }
+    >;
+  } | null>(null);
+  const [byokKeys, setByokKeys] = useState<Record<string, string>>({});
+  const [byokModels, setByokModels] = useState<Record<string, string>>({
+    gemini: 'gemini-2.5-flash',
+    openai: 'gpt-4o',
+    claude: 'claude-sonnet-4-20250514',
+    custom: '',
+  });
+  const [byokBaseUrls, setByokBaseUrls] = useState<Record<string, string>>({});
+  const [byokSaving, setByokSaving] = useState(false);
+  const [byokTesting, setByokTesting] = useState(false);
+  const [byokStatus, setByokStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const scrollEndRef = useRef<HTMLDivElement>(null);
@@ -298,6 +322,127 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
       void refreshPreview();
     }
   }, [inspectorOpen, inspectorTab, session.files]);
+
+  useEffect(() => {
+    if (!byokExpanded || byokVault) return;
+    let active = true;
+    void (async () => {
+      try {
+        const token = await getCurrentIdToken();
+        const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+        const res = await fetch('/api/ai/vault', { headers });
+        if (!res.ok || !active) return;
+        const data = (await res.json()) as {
+          activeProvider?: string;
+          providers?: Record<
+            string,
+            { provider: string; label: string; configured: boolean; model: string; keyHint?: string; baseUrl?: string }
+          >;
+        };
+        if (data.providers) {
+          setByokVault({
+            activeProvider: data.activeProvider || 'gemini',
+            providers: data.providers,
+          });
+          setByokModels((prev) => ({
+            ...prev,
+            gemini: data.providers?.gemini?.model || prev.gemini,
+            openai: data.providers?.openai?.model || prev.openai,
+            claude: data.providers?.claude?.model || prev.claude,
+            custom: data.providers?.custom?.model || prev.custom,
+          }));
+          setByokBaseUrls((prev) => ({
+            ...prev,
+            custom: data.providers?.custom?.baseUrl || prev.custom || '',
+            openai: data.providers?.openai?.baseUrl || prev.openai || '',
+          }));
+        }
+      } catch {
+        // Non-blocking vault prefetch
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [byokExpanded, byokVault]);
+
+  const handleSaveByokKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (byokSaving) return;
+    setByokSaving(true);
+    setByokStatus(null);
+    try {
+      const token = await getCurrentIdToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const res = await fetch('/api/ai/vault', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          activeProvider: byokProvider,
+          entries: {
+            [byokProvider]: {
+              apiKey: byokKeys[byokProvider] !== undefined ? byokKeys[byokProvider] : undefined,
+              model: byokModels[byokProvider],
+              baseUrl: byokBaseUrls[byokProvider],
+            },
+          },
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setByokVault({ activeProvider: data.activeProvider, providers: data.providers });
+        setByokKeys((prev) => ({ ...prev, [byokProvider]: '' }));
+        setByokStatus({ ok: true, message: `${byokProvider.toUpperCase()} API key saved to Vault.` });
+      } else {
+        setByokStatus({ ok: false, message: data.error || 'Failed to save API key.' });
+      }
+    } catch (err) {
+      setByokStatus({ ok: false, message: err instanceof Error ? err.message : 'Network error' });
+    } finally {
+      setByokSaving(false);
+    }
+  };
+
+  const handleTestByokKey = async () => {
+    if (byokTesting) return;
+    const keyDraft = byokKeys[byokProvider]?.trim();
+    const configured = byokVault?.providers?.[byokProvider]?.configured;
+    if (!keyDraft && !configured) {
+      setByokStatus({ ok: false, message: 'Enter an API key first to test it.' });
+      return;
+    }
+    setByokTesting(true);
+    setByokStatus(null);
+    try {
+      const token = await getCurrentIdToken();
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      const res = await fetch('/api/ai/vault/test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider: byokProvider,
+          apiKey: keyDraft || 'STORED_SECRET_PLACEHOLDER',
+          model: byokModels[byokProvider],
+          baseUrl: byokBaseUrls[byokProvider],
+        }),
+      });
+      const data = await res.json();
+      setByokStatus({
+        ok: Boolean(data.ok),
+        message: data.message || data.error || 'Connection check finished.',
+      });
+    } catch (err) {
+      setByokStatus({ ok: false, message: err instanceof Error ? err.message : 'Connection test failed.' });
+    } finally {
+      setByokTesting(false);
+    }
+  };
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -699,6 +844,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              setMcpPopupVisible((v) => !v);
+            }}
+            className={`inline-flex min-h-[40px] sm:min-h-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
+              mcpPopupVisible
+                ? 'border-[#C4B5FD] bg-[#F3F0FF] text-[#5B47E0] dark:border-[#7C68EE] dark:bg-[#1E1938] dark:text-[#C4B5FD]'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+            }`}
+            title="Manage MCPs & BYOK API keys right from Chat"
+          >
+            <KeyRound className="h-3.5 w-3.5 text-[#7C68EE]" />
+            <span className="hidden sm:inline whitespace-nowrap">MCP · BYOK</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setInspectorOpen((v) => !v)}
             className="min-h-[40px] sm:min-h-0 rounded-xl bg-[#111827] px-3 sm:px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
           >
@@ -709,7 +870,176 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
 
       {/* Main Body + Optional Inspector Drawer */}
       <div className="flex min-h-0 flex-1">
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {/* Non-interrupting MCP & BYOK Popup Overlay (never pauses AI streaming or steals focus) */}
+          {mcpPopupVisible && (
+            <div
+              role="region"
+              aria-label="MCP and BYOK quick manager"
+              className="pointer-events-auto mx-3 mt-2.5 shrink-0 sm:mx-0 sm:mt-0 sm:absolute sm:right-5 sm:top-3 z-20 sm:w-[22.5rem] rounded-2xl border border-slate-200/90 bg-white/95 p-3.5 shadow-lg backdrop-blur-xs dark:border-slate-700/80 dark:bg-[#111827]/95"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <McpAppIcon id="cortex-backend" size="xs" />
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    MCP &amp; BYOK Workspace
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMcpPopupVisible(false)}
+                  aria-label="Dismiss MCP and BYOK popup"
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                You can also manage the MCPs and connection of development directly from here in the application.{' '}
+                <span className="font-mono font-semibold text-[#6D5DF6] dark:text-[#A78BFA]">
+                  BYOK
+                </span>
+                .
+              </p>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setByokExpanded((v) => !v);
+                    setByokStatus(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  <span>{byokExpanded ? 'Hide API Key Form' : 'Add an API Key'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('mcp')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Server className="h-3 w-3 text-[#7C68EE]" />
+                  <span>Manage MCPs ({connectedMcpCount}/16)</span>
+                </button>
+              </div>
+
+              {byokExpanded && (
+                <form
+                  onSubmit={(e) => void handleSaveByokKey(e)}
+                  className="mt-3 space-y-2.5 border-t border-slate-200 pt-3 dark:border-slate-800"
+                >
+                  <div className="grid grid-cols-4 gap-1">
+                    {(['gemini', 'openai', 'claude', 'custom'] as const).map((prov) => {
+                      const active = byokProvider === prov;
+                      const configured = byokVault?.providers?.[prov]?.configured;
+                      return (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() => {
+                            setByokProvider(prov);
+                            setByokStatus(null);
+                          }}
+                          className={`flex items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-[11px] font-medium capitalize cursor-pointer ${
+                            active
+                              ? 'border-[#7C68EE] bg-[#F3F0FF] text-[#5B47E0] dark:bg-[#1E1938] dark:text-[#C4B5FD]'
+                              : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {configured && (
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                          )}
+                          <span>{prov === 'openai' ? 'GPT' : prov}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      API Key ({byokProvider.toUpperCase()})
+                    </label>
+                    <input
+                      type="password"
+                      value={byokKeys[byokProvider] || ''}
+                      onChange={(e) =>
+                        setByokKeys((prev) => ({ ...prev, [byokProvider]: e.target.value }))
+                      }
+                      placeholder={
+                        byokVault?.providers?.[byokProvider]?.configured
+                          ? `Saved (${byokVault.providers[byokProvider].keyHint || '****'}) — paste to update`
+                          : 'Paste your API key (stored in server Vault)...'
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                        Model
+                      </label>
+                      <input
+                        type="text"
+                        value={byokModels[byokProvider] || ''}
+                        onChange={(e) =>
+                          setByokModels((prev) => ({ ...prev, [byokProvider]: e.target.value }))
+                        }
+                        placeholder="e.g. gpt-4o"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                        Base URL (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={byokBaseUrls[byokProvider] || ''}
+                        onChange={(e) =>
+                          setByokBaseUrls((prev) => ({ ...prev, [byokProvider]: e.target.value }))
+                        }
+                        placeholder="https://api..."
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {byokStatus && (
+                    <div
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                        byokStatus.ok
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200'
+                          : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200'
+                      }`}
+                    >
+                      {byokStatus.message}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleTestByokKey()}
+                      disabled={byokTesting || byokSaving}
+                      className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {byokTesting ? 'Testing...' : 'Test Key'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={byokSaving || byokTesting}
+                      className="rounded-lg bg-[#7C68EE] px-3 py-1 text-[11px] font-medium text-white hover:bg-[#6B56E6] disabled:opacity-50 cursor-pointer"
+                    >
+                      {byokSaving ? 'Saving...' : 'Save Key'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
           {(session.plan.active || session.todos.length > 0) && (
             <div className="border-b border-slate-100 bg-slate-50/60 px-6 py-2.5 dark:border-slate-800 dark:bg-[#111827]">
               <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 dark:text-slate-300">

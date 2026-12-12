@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import type {
   AccountApp,
+  AdminStorageMode,
   AgentPresetId,
   CustomPluginSpec,
   McpActivity,
@@ -18,21 +19,27 @@ import type {
 } from '../shared/types.ts';
 import { FolderOpen, Menu, MessageSquare, Plus, Server, Terminal } from 'lucide-react';
 import { ChatWorkspace } from './components/ChatWorkspace.tsx';
+import { AdminStorageConsole } from './components/AdminStorageConsole.tsx';
 import { CortexLogoMark } from './components/CortexOrb.tsx';
 import { ExploreView } from './components/ExploreView.tsx';
 import { FilesView } from './components/FilesView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
+import { LandingPage } from './components/LandingPage.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
 import { McpHubView } from './components/McpHubView.tsx';
 import { OAuthConsentView } from './components/OAuthConsentView.tsx';
 import { Sidebar, type SidebarTab } from './components/Sidebar.tsx';
 import { TerminalView } from './components/TerminalView.tsx';
 import {
+  clearFirestoreQuotaExhausted,
   deleteAccountAppFromFirestore,
   deleteCloudMemoryFromFirestore,
   deleteSessionFromFirestore,
+  FIRESTORE_UPGRADE_URL,
   getCurrentIdToken,
   googleSignIn,
+  isFirestoreQuotaError,
+  isFirestoreQuotaExhausted,
   listAccountAppsFromFirestore,
   listCloudMemoriesFromFirestore,
   listMcpActivitiesFromFirestore,
@@ -45,6 +52,7 @@ import {
   saveCloudMemoryToFirestore,
   saveMcpTokenMetaToFirestore,
   saveSessionToFirestore,
+  subscribeFirestoreQuotaExhausted,
   subscribeToAccountApps,
   subscribeToMcpActivities,
   upsertUserProfile,
@@ -92,6 +100,25 @@ function mergeMcpActivitiesList(incoming: McpActivity[], existing: McpActivity[]
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 80);
 }
 
+function computeSessionSaveSig(s: SessionState): string {
+  const fileEntries = Object.entries(s.files ?? {});
+  const totalFileChars = fileEntries.reduce((sum, [, f]) => sum + (f?.content?.length ?? 0), 0);
+  const lastMsg = s.messages?.at(-1);
+  return [
+    s.title,
+    s.presetId,
+    s.permissionPreset,
+    s.model,
+    s.messages?.length ?? 0,
+    lastMsg?.id ?? '',
+    lastMsg?.content?.length ?? 0,
+    s.trajectory?.length ?? 0,
+    fileEntries.length,
+    totalFileChars,
+    (s.disabledTools ?? []).join(','),
+  ].join('|');
+}
+
 interface PendingApprovalItem {
   approvalId: string;
   messageId: string;
@@ -101,7 +128,10 @@ interface PendingApprovalItem {
 export default function App() {
   const isOAuthAuthorizeRoute =
     typeof window !== 'undefined' && window.location.pathname === '/oauth/authorize';
-  const [activeTab, setActiveTab] = useState<SidebarTab>('chat');
+  const isAdminStorageRoute =
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/+$/, '') === '/settings/657';
+  const [activeTab, setActiveTab] = useState<SidebarTab>('mcp');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileKeyboardActive, setMobileKeyboardActive] = useState(false);
@@ -124,6 +154,7 @@ export default function App() {
   const [nameDraft, setNameDraft] = useState('');
 
   const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
 
   const [presets, setPresets] = useState<PresetDefinition[]>([]);
@@ -173,9 +204,42 @@ export default function App() {
   const [liveToolCalls, setLiveToolCalls] = useState<ToolCallRecord[]>([]);
   const [pendingApproval, setPendingApproval] = useState<PendingApprovalItem | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [firestoreQuotaExceeded, setFirestoreQuotaExceeded] = useState<boolean>(() =>
+    isFirestoreQuotaExhausted(),
+  );
+  const [quotaBannerDismissed, setQuotaBannerDismissed] = useState(false);
+  const [backendStorageMode, setBackendStorageMode] = useState<AdminStorageMode>('device_primary');
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const lastSavedSessionSigRef = useRef<Record<string, string>>({});
+  const prevAuthUidRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  const userNameRef = useRef<string>(userName);
+  const accountAppsRef = useRef<AccountApp[]>(accountApps);
+  const backendStorageModeRef = useRef<AdminStorageMode>(backendStorageMode);
+
+  useEffect(() => {
+    backendStorageModeRef.current = backendStorageMode;
+  }, [backendStorageMode]);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    userNameRef.current = userName;
+  }, [userName]);
+
+  useEffect(() => {
+    accountAppsRef.current = accountApps;
+  }, [accountApps]);
+
+  useEffect(() => {
+    return subscribeFirestoreQuotaExhausted((exhausted) => {
+      setFirestoreQuotaExceeded(exhausted);
+      if (exhausted) setQuotaBannerDismissed(false);
+    });
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -312,37 +376,71 @@ export default function App() {
 
   const syncAccountData = useCallback(async (user: User) => {
     try {
-      await upsertUserProfile(user);
       const idToken = await user.getIdToken();
 
-      // Bridge user's Firebase tokens to the backend so MCP & serverless calls persist directly to Firestore
-      void fetch('/api/account/session-bridge', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          fbRefreshToken: user.refreshToken || undefined,
-        }),
-      }).catch(() => {});
+      // Bridge user's Firebase tokens to the backend & detect active storage mode (device_primary vs dual_sync)
+      let activeMode: AdminStorageMode = backendStorageModeRef.current;
+      try {
+        const bridgeRes = await fetch('/api/account/session-bridge', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            fbRefreshToken: user.refreshToken || undefined,
+          }),
+        });
+        if (bridgeRes.ok) {
+          const bridgeData = (await bridgeRes.json()) as { storageMode?: AdminStorageMode };
+          if (bridgeData.storageMode) {
+            activeMode = bridgeData.storageMode;
+            setBackendStorageMode(bridgeData.storageMode);
+          }
+        }
+      } catch {
+        // Ignore transient bridge errors
+      }
 
-      const [fsApps, fsTokens, fsMemories, fsActivities, fsSessions, serverActsRes] = await Promise.all([
-        listAccountAppsFromFirestore(user.uid),
-        listMcpTokenMetasFromFirestore(user.uid),
-        listCloudMemoriesFromFirestore(user.uid),
-        listMcpActivitiesFromFirestore(user.uid).catch(() => [] as McpActivity[]),
-        listSessionsFromFirestore(user.uid).catch(() => [] as SessionState[]),
+      if (activeMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+        await upsertUserProfile(user).catch(() => {});
+      }
+
+      const skipFsReads = activeMode === 'device_primary' || isFirestoreQuotaExhausted();
+
+      const [
+        fsApps,
+        fsTokens,
+        fsMemories,
+        fsActivities,
+        fsSessions,
+        serverActsRes,
+        serverSessionsRes,
+      ] = await Promise.all([
+        skipFsReads ? Promise.resolve([] as AccountApp[]) : listAccountAppsFromFirestore(user.uid).catch(() => [] as AccountApp[]),
+        skipFsReads ? Promise.resolve([] as McpTokenMeta[]) : listMcpTokenMetasFromFirestore(user.uid).catch(() => [] as McpTokenMeta[]),
+        skipFsReads ? Promise.resolve({} as Record<string, MemoryEntry>) : listCloudMemoriesFromFirestore(user.uid).catch(() => ({} as Record<string, MemoryEntry>)),
+        skipFsReads ? Promise.resolve([] as McpActivity[]) : listMcpActivitiesFromFirestore(user.uid).catch(() => [] as McpActivity[]),
+        skipFsReads ? Promise.resolve([] as SessionState[]) : listSessionsFromFirestore(user.uid).catch(() => [] as SessionState[]),
         fetch('/api/account/mcp-activities', {
           headers: { Authorization: `Bearer ${idToken}` },
         })
           .then((r) => (r.ok ? (r.json() as Promise<{ activities?: McpActivity[] }>) : { activities: [] }))
           .catch(() => ({ activities: [] as McpActivity[] })),
+        fetch('/api/account/sessions', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<{ sessions?: SessionState[] }>) : { sessions: [] }))
+          .catch(() => ({ sessions: [] as SessionState[] })),
       ]);
 
-      // Merge cloud sessions with local sessions so chat & trajectory history never disappears
-      if (fsSessions.length > 0) {
-        setSessions((prev) => mergeSessionsList(fsSessions, prev));
+      // Merge device/server sessions + Firestore sessions with local sessions
+      const combinedSessions = mergeSessionsList(serverSessionsRes.sessions ?? [], fsSessions);
+      if (combinedSessions.length > 0) {
+        for (const s of combinedSessions) {
+          lastSavedSessionSigRef.current[s.id] = computeSessionSaveSig(s);
+        }
+        setSessions((prev) => mergeSessionsList(combinedSessions, prev));
       }
 
       // Merge Firestore & server MCP activities
@@ -351,7 +449,7 @@ export default function App() {
         setMcpActivities((prev) => mergeMcpActivitiesList(combinedActs, prev));
       }
 
-      // Sync apps bidirectionally between Firestore and server /api/account/apps
+      // Sync apps bidirectionally between device-backed backend and client
       const syncRes = await fetch('/api/account/apps/sync', {
         method: 'POST',
         headers: {
@@ -361,14 +459,27 @@ export default function App() {
         body: JSON.stringify({ apps: fsApps }),
       });
       if (syncRes.ok) {
-        const synced = (await syncRes.json()) as { apps: AccountApp[] };
+        const synced = (await syncRes.json()) as {
+          apps: AccountApp[];
+          storageMode?: AdminStorageMode;
+        };
+        if (synced.storageMode) {
+          setBackendStorageMode(synced.storageMode);
+        }
         setAccountApps(synced.apps);
-        // Save any server-only MCP-created apps back to Firestore
-        const fsIds = new Set(fsApps.map((a) => a.id));
-        for (const app of synced.apps) {
-          const existing = fsApps.find((f) => f.id === app.id);
-          if (!fsIds.has(app.id) || (existing && app.updatedAt > existing.updatedAt)) {
-            await saveAccountAppToFirestore(user.uid, { ...app, ownerId: user.uid });
+        if (activeMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+          const fsById = new Map(fsApps.map((a) => [a.id, a]));
+          for (const app of synced.apps) {
+            const existing = fsById.get(app.id);
+            const changed =
+              !existing ||
+              existing.name !== app.name ||
+              existing.description !== app.description ||
+              existing.entryFile !== app.entryFile ||
+              JSON.stringify(existing.files ?? {}) !== JSON.stringify(app.files ?? {});
+            if (changed) {
+              await saveAccountAppToFirestore(user.uid, { ...app, ownerId: user.uid });
+            }
           }
         }
       } else {
@@ -390,29 +501,39 @@ export default function App() {
         });
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Account sync failed');
+      if (isFirestoreQuotaError(err)) {
+        setFirestoreQuotaExceeded(true);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Account sync failed');
+      }
     }
   }, []);
 
   useEffect(() => {
     const unsub = onAuthChanged((user) => {
+      const prevUid = prevAuthUidRef.current;
+      prevAuthUidRef.current = user?.uid ?? null;
       setAuthUser(user);
+      setAuthReady(true);
       if (user) {
-        if (user.displayName && !userName) {
+        if (!prevUid) {
+          setActiveTab('mcp');
+        }
+        if (user.displayName && !userNameRef.current) {
           setUserName(user.displayName);
         }
-        if (!isOAuthAuthorizeRoute) {
+        if (!isOAuthAuthorizeRoute && prevUid !== user.uid) {
           void syncAccountData(user);
         }
       } else {
         setMcpTokens([]);
       }
       if (!isOAuthAuthorizeRoute) {
-        void refreshMcpServers(activeSessionId);
+        void refreshMcpServers(activeSessionIdRef.current);
       }
     });
     return unsub;
-  }, [activeSessionId, isOAuthAuthorizeRoute, refreshMcpServers, syncAccountData, userName]);
+  }, [isOAuthAuthorizeRoute, refreshMcpServers, syncAccountData]);
 
   // Real-time Firestore listeners so MCP AI apps and activities auto-appear immediately
   useEffect(() => {
@@ -557,36 +678,48 @@ export default function App() {
     [sessions, activeSessionId],
   );
 
-  // Debounced auto-save of active session history (messages, trajectory, workspace files) to Firestore
+  // Debounced auto-save of active session history (to Device Backend Storage and/or Firestore)
   useEffect(() => {
-    if (!authUser || !activeSession || isRunning || isOAuthAuthorizeRoute) return;
+    if (!authUser || !activeSession || isRunning || isOAuthAuthorizeRoute) {
+      return;
+    }
     const hasContent =
       activeSession.messages.length > 0 ||
       activeSession.trajectory.length > 0 ||
       Object.keys(activeSession.files ?? {}).length > 0;
     if (!hasContent) return;
 
-    const sig = [
-      activeSession.title,
-      activeSession.presetId,
-      activeSession.permissionPreset,
-      activeSession.messages.length,
-      activeSession.trajectory.length,
-      Object.keys(activeSession.files ?? {}).length,
-      activeSession.updatedAt,
-    ].join('|');
-
+    const sig = computeSessionSaveSig(activeSession);
     if (lastSavedSessionSigRef.current[activeSession.id] === sig) return;
 
     const timer = setTimeout(() => {
       lastSavedSessionSigRef.current[activeSession.id] = sig;
-      void saveSessionToFirestore(authUser.uid, activeSession).catch((err) => {
-        console.error('Session auto-save failed:', err);
-      });
-    }, 1600);
+      void (async () => {
+        try {
+          const idToken = await authUser.getIdToken();
+          await fetch('/api/account/sessions/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ sessions: [activeSession] }),
+          });
+        } catch {
+          // Ignore transient device sync errors
+        }
+        if (backendStorageMode !== 'device_primary' && !firestoreQuotaExceeded) {
+          void saveSessionToFirestore(authUser.uid, activeSession).catch((err) => {
+            if (!isFirestoreQuotaError(err)) {
+              console.error('Session auto-save failed:', err);
+            }
+          });
+        }
+      })();
+    }, 3500);
 
     return () => clearTimeout(timer);
-  }, [activeSession, authUser, isOAuthAuthorizeRoute, isRunning]);
+  }, [activeSession, authUser, backendStorageMode, firestoreQuotaExceeded, isOAuthAuthorizeRoute, isRunning]);
 
   const replaceSession = useCallback((updated: SessionState) => {
     setSessions((prev) => {
@@ -643,7 +776,16 @@ export default function App() {
   const handleDeleteSession = async (id: string) => {
     await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
     if (authUser) {
-      void deleteSessionFromFirestore(authUser.uid, id);
+      const idToken = await authUser.getIdToken().catch(() => null);
+      if (idToken) {
+        void fetch(`/api/account/sessions/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }).catch(() => {});
+      }
+      if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+        void deleteSessionFromFirestore(authUser.uid, id).catch(() => {});
+      }
     }
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== id);
@@ -761,8 +903,8 @@ export default function App() {
     mutateActiveSession((s) => ({ ...s, memory: data.memory }));
     setGlobalMemory(data.globalMemory);
 
-    if (scope === 'global' && authUser && data.globalMemory[key]) {
-      void saveCloudMemoryToFirestore(authUser.uid, data.globalMemory[key]);
+    if (scope === 'global' && authUser && data.globalMemory[key] && !isFirestoreQuotaExhausted()) {
+      void saveCloudMemoryToFirestore(authUser.uid, data.globalMemory[key]).catch(() => {});
     }
   };
 
@@ -786,8 +928,8 @@ export default function App() {
     mutateActiveSession((s) => ({ ...s, memory: data.memory }));
     setGlobalMemory(data.globalMemory);
 
-    if (scope === 'global' && authUser) {
-      void deleteCloudMemoryFromFirestore(authUser.uid, key);
+    if (scope === 'global' && authUser && !isFirestoreQuotaExhausted()) {
+      void deleteCloudMemoryFromFirestore(authUser.uid, key).catch(() => {});
     }
   };
 
@@ -974,7 +1116,6 @@ export default function App() {
     };
     setAccountApps((prev) => [appRecord, ...prev]);
     if (authUser) {
-      await saveAccountAppToFirestore(authUser.uid, appRecord);
       const idToken = await authUser.getIdToken();
       await fetch('/api/account/apps/sync', {
         method: 'POST',
@@ -984,6 +1125,9 @@ export default function App() {
         },
         body: JSON.stringify({ apps: [appRecord] }),
       });
+      if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+        await saveAccountAppToFirestore(authUser.uid, appRecord).catch(() => {});
+      }
     }
   };
 
@@ -999,13 +1143,13 @@ export default function App() {
     setAccountApps((prev) => prev.filter((a) => a.id !== appId));
     if (authUser) {
       const idToken = await authUser.getIdToken();
-      await Promise.all([
-        deleteAccountAppFromFirestore(authUser.uid, appId),
-        fetch(`/api/account/apps/${encodeURIComponent(appId)}`, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${idToken}` },
-        }),
-      ]);
+      await fetch(`/api/account/apps/${encodeURIComponent(appId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+        await deleteAccountAppFromFirestore(authUser.uid, appId).catch(() => {});
+      }
     }
   };
 
@@ -1019,14 +1163,30 @@ export default function App() {
       if (res.ok) {
         const data = (await res.json()) as { apps: AccountApp[] };
         if (Array.isArray(data.apps)) {
+          const prevById = new Map(accountAppsRef.current.map((a) => [a.id, a]));
           setAccountApps(data.apps);
-          for (const app of data.apps) {
-            await saveAccountAppToFirestore(authUser.uid, { ...app, ownerId: authUser.uid });
+          if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+            for (const app of data.apps) {
+              const prev = prevById.get(app.id);
+              const changed =
+                !prev ||
+                prev.name !== app.name ||
+                prev.description !== app.description ||
+                prev.entryFile !== app.entryFile ||
+                JSON.stringify(prev.files ?? {}) !== JSON.stringify(app.files ?? {});
+              if (changed) {
+                await saveAccountAppToFirestore(authUser.uid, { ...app, ownerId: authUser.uid });
+              }
+            }
           }
         }
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Sync failed');
+      if (isFirestoreQuotaError(err)) {
+        setFirestoreQuotaExceeded(true);
+      } else {
+        setErrorMessage(err instanceof Error ? err.message : 'Sync failed');
+      }
     }
   };
 
@@ -1133,11 +1293,11 @@ export default function App() {
                 event.app,
                 ...prev.filter((a) => a.id !== event.app.id),
               ]);
-              if (authUser) {
+              if (authUser && backendStorageModeRef.current !== 'device_primary' && !isFirestoreQuotaExhausted()) {
                 void saveAccountAppToFirestore(authUser.uid, {
                   ...event.app,
                   ownerId: authUser.uid,
-                });
+                }).catch(() => {});
               }
               break;
             case 'todo/update':
@@ -1168,9 +1328,25 @@ export default function App() {
               }));
               break;
             case 'turn/end':
+              lastSavedSessionSigRef.current[event.session.id] = computeSessionSaveSig(event.session);
               replaceSession(event.session);
               if (authUser) {
-                void saveSessionToFirestore(authUser.uid, event.session).catch(() => {});
+                void authUser
+                  .getIdToken()
+                  .then((tok) =>
+                    fetch('/api/account/sessions/sync', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${tok}`,
+                      },
+                      body: JSON.stringify({ sessions: [event.session] }),
+                    }),
+                  )
+                  .catch(() => {});
+                if (backendStorageModeRef.current !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+                  void saveSessionToFirestore(authUser.uid, event.session).catch(() => {});
+                }
               }
               break;
             case 'error':
@@ -1228,6 +1404,40 @@ export default function App() {
         authLoading={authLoading}
         onSignIn={handleSignIn}
         onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  if (isAdminStorageRoute) {
+    return (
+      <AdminStorageConsole
+        authUser={authUser}
+        authReady={authReady}
+        authLoading={authLoading}
+        darkMode={darkMode}
+        onSignIn={handleSignIn}
+        onSignOut={handleSignOut}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+      />
+    );
+  }
+
+  if (!authReady) {
+    return (
+      <div className="flex h-full items-center justify-center bg-[#F5F5F7] text-sm text-slate-500 dark:bg-[#0B0F17] dark:text-slate-400">
+        Loading Cortex...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <LandingPage
+        authLoading={authLoading}
+        errorMessage={errorMessage}
+        darkMode={darkMode}
+        onSignIn={handleSignIn}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
       />
     );
   }
@@ -1314,6 +1524,47 @@ export default function App() {
             </header>
           )}
 
+          {firestoreQuotaExceeded && !quotaBannerDismissed && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/90 px-4 py-2 text-xs text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <div className="min-w-0 flex-1">
+                <span className="font-semibold">Firestore daily free write quota reached.</span>{' '}
+                <span>
+                  Cloud auto-sync is paused until midnight Pacific so retries don&apos;t overload the backend (local storage remains active).{' '}
+                </span>
+                <a
+                  href={FIRESTORE_UPGRADE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-medium underline underline-offset-2 hover:opacity-80"
+                >
+                  Open Firestore Console
+                </a>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearFirestoreQuotaExhausted();
+                    if (authUser) void syncAccountData(authUser);
+                  }}
+                  className="rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer dark:border-amber-800 dark:bg-amber-900/40 dark:text-amber-100"
+                >
+                  Retry sync
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuotaBannerDismissed(true)}
+                  className="rounded-lg px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 cursor-pointer dark:text-amber-200 dark:hover:bg-amber-900/40"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'chat' && (
             <ChatWorkspace
               session={activeSession}
@@ -1384,6 +1635,8 @@ export default function App() {
               onOpenAppInWorkspace={handleOpenAppInWorkspace}
               onDeleteApp={handleDeleteApp}
               onSyncAccountApps={handleSyncAccountApps}
+              onRefreshMcpServers={() => refreshMcpServers(activeSession.id)}
+              onOpenChat={() => setActiveTab('chat')}
             />
           )}
 
@@ -1429,9 +1682,9 @@ export default function App() {
             >
               {(
                 [
+                  { id: 'mcp', label: 'MCP Hub', icon: Server },
                   { id: 'chat', label: 'Chat', icon: MessageSquare },
                   { id: 'terminal', label: 'Terminal', icon: Terminal },
-                  { id: 'mcp', label: 'MCP', icon: Server },
                   { id: 'files', label: 'Files', icon: FolderOpen },
                 ] as const
               ).map((item) => {

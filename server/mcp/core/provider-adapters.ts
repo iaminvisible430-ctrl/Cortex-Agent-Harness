@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import type { AccountApp } from '../../../shared/types.ts';
 import {
   coreState,
@@ -333,15 +334,159 @@ export async function ghCommitAndPushChanges(params: {
   };
 }
 
+const BINARY_OR_IGNORED_EXT_RE = /\.(png|jpg|jpeg|gif|webp|avif|ico|woff2?|ttf|eot|otf|pdf|zip|tar|gz|tgz|br|wasm|exe|dll|so|dylib|mp3|mp4|webm|mov|pyc|class)$/i;
+const MAX_IMPORT_FILE_BYTES = 512_000;
+
+function isIgnoredRepoPath(p: string): boolean {
+  const clean = p.replace(/^\/+/, '');
+  return (
+    !clean ||
+    clean.startsWith('node_modules/') ||
+    clean.includes('/node_modules/') ||
+    clean.startsWith('.git/') ||
+    clean.includes('/.git/') ||
+    clean.startsWith('dist/') ||
+    clean.startsWith('.next/') ||
+    BINARY_OR_IGNORED_EXT_RE.test(clean)
+  );
+}
+
+function scoreRepoFilePriority(filePath: string): number {
+  const lower = filePath.toLowerCase();
+  if (/^(package\.json|tsconfig.*\.json|vite\.config\..+|vercel\.json|next\.config\..+|index\.html)$/.test(lower)) {
+    return 0;
+  }
+  if (/^src\/(main|index|app)\.(tsx?|jsx?)$/.test(lower) || /^(app|pages)\/_?(app|layout|page|index)\.(tsx?|jsx?)$/.test(lower)) {
+    return 1;
+  }
+  if (!lower.includes('/')) return 2; // other root files
+  if (lower.startsWith('src/') || lower.startsWith('app/') || lower.startsWith('server/') || lower.startsWith('shared/') || lower.startsWith('api/')) {
+    return 3;
+  }
+  if (lower.startsWith('public/') || lower.startsWith('docs/')) return 5;
+  return 4;
+}
+
+function extractTextFilesFromTarGz(
+  tarGzBuf: Buffer,
+  maxFiles: number,
+): { files: Record<string, string>; skipped: Array<{ path: string; reason: string }>; totalEntries: number; truncated: boolean } {
+  const tar = gunzipSync(tarGzBuf);
+  const candidates: Array<{ path: string; content: string }> = [];
+  const skipped: Array<{ path: string; reason: string }> = [];
+  let totalEntries = 0;
+  let nextPaxPath: string | null = null;
+  let nextLongLinkPath: string | null = null;
+  let offset = 0;
+
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    offset += 512;
+    if (header.every((b) => b === 0)) break;
+
+    const rawSize = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
+    const size = rawSize ? parseInt(rawSize, 8) : 0;
+    const typeFlag = String.fromCharCode(header[156] || 0);
+    const dataEnd = offset + size;
+    const paddedBlocks = Math.ceil(size / 512) * 512;
+
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    let fullPath = nextLongLinkPath || nextPaxPath || (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    nextLongLinkPath = null;
+    nextPaxPath = null;
+
+    if (typeFlag === 'L' && dataEnd <= tar.length) {
+      nextLongLinkPath = tar.subarray(offset, dataEnd).toString('utf8').replace(/\0+$/, '');
+      offset += paddedBlocks;
+      continue;
+    }
+    if (typeFlag === 'x' && dataEnd <= tar.length) {
+      const paxText = tar.subarray(offset, dataEnd).toString('utf8');
+      for (const line of paxText.split('\n')) {
+        const eqIdx = line.indexOf(' path=');
+        if (eqIdx !== -1) {
+          nextPaxPath = line.slice(eqIdx + 6);
+          break;
+        }
+      }
+      offset += paddedBlocks;
+      continue;
+    }
+    if (typeFlag !== '0' && typeFlag !== '\0') {
+      offset += paddedBlocks;
+      continue;
+    }
+
+    // Strip GitHub's single top-level `<owner>-<repo>-<sha>/` folder prefix
+    const slashIdx = fullPath.indexOf('/');
+    const relPath = slashIdx >= 0 ? fullPath.slice(slashIdx + 1).replace(/^\.\//, '') : fullPath;
+    if (!relPath || relPath === 'pax_global_header') {
+      offset += paddedBlocks;
+      continue;
+    }
+
+    totalEntries++;
+    if (isIgnoredRepoPath(relPath)) {
+      skipped.push({ path: relPath, reason: 'ignored_or_binary' });
+      offset += paddedBlocks;
+      continue;
+    }
+    if (size > MAX_IMPORT_FILE_BYTES || dataEnd > tar.length) {
+      skipped.push({ path: relPath, reason: 'exceeds_512kb_limit' });
+      offset += paddedBlocks;
+      continue;
+    }
+
+    const slice = tar.subarray(offset, dataEnd);
+    // Quick binary check: reject null bytes
+    if (slice.includes(0)) {
+      skipped.push({ path: relPath, reason: 'binary_content' });
+      offset += paddedBlocks;
+      continue;
+    }
+
+    candidates.push({ path: relPath, content: slice.toString('utf8') });
+    offset += paddedBlocks;
+  }
+
+  candidates.sort((a, b) => {
+    const diff = scoreRepoFilePriority(a.path) - scoreRepoFilePriority(b.path);
+    return diff !== 0 ? diff : a.path.localeCompare(b.path);
+  });
+
+  const selected = candidates.slice(0, maxFiles);
+  const files: Record<string, string> = {};
+  for (const item of selected) {
+    files[item.path] = item.content;
+  }
+  const truncatedByCap = candidates.length > selected.length;
+  for (const omitted of candidates.slice(maxFiles)) {
+    skipped.push({ path: omitted.path, reason: 'max_files_limit' });
+  }
+
+  return { files, skipped, totalEntries, truncated: truncatedByCap };
+}
+
 export async function ghPullOrImportRepository(params: {
   token: string;
   ownerRepo: string;
   branch?: string;
   maxFiles?: number;
-}): Promise<{ branch: string; files: Record<string, string>; truncated: boolean }> {
+}): Promise<{
+  branch: string;
+  files: Record<string, string>;
+  truncated: boolean;
+  total_repo_files: number;
+  eligible_files: number;
+  imported_count: number;
+  omitted_files: string[];
+  skipped_files: Array<{ path: string; reason: string }>;
+}> {
   const headers = ghHeaders(params.token);
   const status = await ghGetRepositoryStatus(params.token, params.ownerRepo, params.branch);
   const branch = params.branch || status.default_branch;
+  const maxFiles = Math.min(1500, Math.max(1, params.maxFiles ?? 500));
 
   const treeRes = await fetch(
     `https://api.github.com/repos/${params.ownerRepo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
@@ -349,45 +494,128 @@ export async function ghPullOrImportRepository(params: {
   );
   const treeJson = (await treeRes.json().catch(() => ({}))) as {
     tree?: Array<{ path?: string; type?: string; sha?: string; size?: number }>;
+    truncated?: boolean;
     message?: string;
   };
   if (!treeRes.ok || !Array.isArray(treeJson.tree)) {
     throw new Error(treeJson.message || 'Unable to read repository file tree');
   }
 
-  const maxFiles = Math.min(80, Math.max(1, params.maxFiles ?? 45));
-  const blobs = treeJson.tree
-    .filter(
-      (n) =>
-        n.type === 'blob' &&
-        n.path &&
-        n.sha &&
-        (n.size ?? 0) <= 250_000 &&
-        !n.path.startsWith('node_modules/') &&
-        !n.path.startsWith('.git/') &&
-        !/\.(png|jpg|jpeg|gif|webp|ico|woff2?|ttf|pdf|zip)$/i.test(n.path),
-    )
-    .slice(0, maxFiles);
+  const allBlobNodes = treeJson.tree.filter((n) => n.type === 'blob' && Boolean(n.path));
+  const skippedFiles: Array<{ path: string; reason: string }> = [];
+  const eligibleNodes: Array<{ path: string; sha: string; size?: number }> = [];
 
-  const files: Record<string, string> = {};
-  for (const item of blobs) {
-    const blobRes = await fetch(`https://api.github.com/repos/${params.ownerRepo}/git/blobs/${item.sha}`, {
-      headers,
-    });
-    const blobJson = (await blobRes.json().catch(() => ({}))) as { content?: string; encoding?: string };
-    if (blobRes.ok && typeof blobJson.content === 'string') {
-      const decoded =
-        blobJson.encoding === 'base64'
-          ? Buffer.from(blobJson.content.replace(/\n/g, ''), 'base64').toString('utf8')
-          : blobJson.content;
-      if (item.path) files[item.path] = decoded;
+  for (const n of allBlobNodes) {
+    const p = n.path!;
+    if (isIgnoredRepoPath(p)) {
+      skippedFiles.push({ path: p, reason: 'ignored_or_binary' });
+      continue;
+    }
+    if ((n.size ?? 0) > MAX_IMPORT_FILE_BYTES) {
+      skippedFiles.push({ path: p, reason: 'exceeds_512kb_limit' });
+      continue;
+    }
+    if (!n.sha) continue;
+    eligibleNodes.push({ path: p, sha: n.sha, size: n.size });
+  }
+
+  // Sort eligible files so configs, entrypoints, and src/* are ALWAYS prioritized first
+  eligibleNodes.sort((a, b) => {
+    const diff = scoreRepoFilePriority(a.path) - scoreRepoFilePriority(b.path);
+    return diff !== 0 ? diff : a.path.localeCompare(b.path);
+  });
+
+  // Fast single-request tarball path for larger repositories (> 35 eligible files or truncated git tree)
+  if (eligibleNodes.length > 35 || treeJson.truncated) {
+    try {
+      const tarballRes = await fetch(
+        `https://api.github.com/repos/${params.ownerRepo}/tarball/${encodeURIComponent(branch)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${params.token}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Cortex-Core-MCP/2.0',
+          },
+          redirect: 'follow',
+        },
+      );
+      if (tarballRes.ok) {
+        const tarBuf = Buffer.from(await tarballRes.arrayBuffer());
+        const extracted = extractTextFilesFromTarGz(tarBuf, maxFiles);
+        const importedCount = Object.keys(extracted.files).length;
+        if (importedCount > 0) {
+          const omitted = extracted.skipped
+            .filter((s) => s.reason === 'max_files_limit')
+            .map((s) => s.path);
+          return {
+            branch,
+            files: extracted.files,
+            truncated: extracted.truncated,
+            total_repo_files: extracted.totalEntries,
+            eligible_files: importedCount + omitted.length,
+            imported_count: importedCount,
+            omitted_files: omitted.slice(0, 100),
+            skipped_files: extracted.skipped.slice(0, 100),
+          };
+        }
+      }
+    } catch {
+      // Fall back seamlessly to Git Blobs API below
     }
   }
 
+  const selectedNodes = eligibleNodes.slice(0, maxFiles);
+  const omittedByCap = eligibleNodes.slice(maxFiles).map((n) => n.path);
+  for (const p of omittedByCap) {
+    skippedFiles.push({ path: p, reason: 'max_files_limit' });
+  }
+
+  const files: Record<string, string> = {};
+  const failedBlobs: string[] = [];
+  const CONCURRENCY = 16;
+
+  for (let i = 0; i < selectedNodes.length; i += CONCURRENCY) {
+    const batch = selectedNodes.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (item) => {
+        try {
+          const blobRes = await fetch(
+            `https://api.github.com/repos/${params.ownerRepo}/git/blobs/${item.sha}`,
+            { headers },
+          );
+          const blobJson = (await blobRes.json().catch(() => ({}))) as { content?: string; encoding?: string };
+          if (blobRes.ok && typeof blobJson.content === 'string') {
+            const decoded =
+              blobJson.encoding === 'base64'
+                ? Buffer.from(blobJson.content.replace(/\n/g, ''), 'base64').toString('utf8')
+                : blobJson.content;
+            if (!decoded.includes('\0')) {
+              files[item.path] = decoded;
+            } else {
+              skippedFiles.push({ path: item.path, reason: 'binary_content' });
+            }
+          } else {
+            failedBlobs.push(item.path);
+            skippedFiles.push({ path: item.path, reason: `blob_http_${blobRes.status}` });
+          }
+        } catch {
+          failedBlobs.push(item.path);
+          skippedFiles.push({ path: item.path, reason: 'blob_fetch_error' });
+        }
+      }),
+    );
+  }
+
+  const omittedFiles = [...omittedByCap, ...failedBlobs];
   return {
     branch,
     files,
-    truncated: treeJson.tree.filter((n) => n.type === 'blob').length > blobs.length,
+    truncated: Boolean(treeJson.truncated) || omittedFiles.length > 0,
+    total_repo_files: allBlobNodes.length,
+    eligible_files: eligibleNodes.length,
+    imported_count: Object.keys(files).length,
+    omitted_files: omittedFiles.slice(0, 100),
+    skipped_files: skippedFiles.slice(0, 100),
   };
 }
 

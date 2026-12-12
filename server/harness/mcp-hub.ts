@@ -9,6 +9,7 @@ import {
   type VerifiedAccountUser,
 } from '../mcp/backend-mcp.ts';
 import type { HarnessCallbacks, SystemPromptService, ToolsRegistryService } from './plugins.ts';
+import { invokeCustomMcpTool, listCustomMcpServersSync } from './custom-mcp.ts';
 import { getGlobalMemory } from './session-store.ts';
 import { runTerminalCommand } from './terminal.ts';
 
@@ -236,6 +237,16 @@ export function resolveMcpServers(
   });
 }
 
+export function resolveAllMcpServers(
+  uid: string,
+  session: SessionState,
+  signedIn: boolean,
+): McpServerDefinition[] {
+  const builtin = resolveMcpServers(session, signedIn);
+  const custom = listCustomMcpServersSync(uid);
+  return [...builtin, ...custom];
+}
+
 function getEffectiveUid(accountUser?: VerifiedAccountUser | null): string {
   return accountUser?.uid || 'local_workspace';
 }
@@ -251,6 +262,12 @@ export async function executeMcpServerTool(
   },
 ): Promise<string> {
   const { session, callbacks, accountUser } = context;
+  const uid = getEffectiveUid(accountUser);
+
+  if (serverId.startsWith('custom_')) {
+    return invokeCustomMcpTool(uid, serverId, toolName, args);
+  }
+
   const server = MCP_SERVER_CATALOG.find((s) => s.id === serverId);
   if (!server) {
     return JSON.stringify({ error: `Unknown MCP server: ${serverId}` });
@@ -265,8 +282,6 @@ export async function executeMcpServerTool(
   if (resolved && !resolved.connected && accountUser) {
     return JSON.stringify({ error: `MCP server "${server.name}" is disconnected. Enable it in MCP Hub.` });
   }
-
-  const uid = getEffectiveUid(accountUser);
 
   switch (serverId) {
     case 'cortex-backend': {
@@ -681,15 +696,52 @@ export const mcpHubPlugin: CordisPlugin<{
       pluginId: 'mcp/hub',
       order: 36,
       render: () => {
-        const servers = resolveMcpServers(session, Boolean(accountUser));
+        const uid = getEffectiveUid(accountUser);
+        const servers = resolveAllMcpServers(uid, session, Boolean(accountUser));
         const connected = servers.filter((s) => s.connected).map((s) => s.id);
         return [
           accountUser
             ? `Signed-in Account: ${accountUser.displayName} (${accountUser.email}) — Account-linked MCP servers unlocked.`
             : 'Account Status: Not signed in yet (built-in MCP servers active; GitHub/Google/Vercel/Account Apps unlock on Google sign-in, or apps save locally until synced).',
-          `Connected MCP Servers (${connected.length}/16): ${connected.join(', ')}`,
+          `Connected MCP Servers (${connected.length}/${servers.length}): ${connected.join(', ')}`,
+          'Call `available_connected_mcps` to inspect all connected built-in and custom MCP servers and their tools on the user Cortex.',
           'When building a complete application for the user, write its files into the workspace AND call `account_create_app` (or `account_update_app`) so the app is saved to their Cortex account.',
         ].join('\n');
+      },
+    });
+
+    tools.register(ctx, {
+      name: 'available_connected_mcps',
+      category: 'mcp',
+      isWrite: false,
+      description:
+        'List which MCP servers (built-in and user custom MCP servers) are currently connected on the user Cortex account, along with their auth methods and tools.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          include_disconnected: {
+            type: Type.BOOLEAN,
+            description: 'Set true to also list paused/disconnected MCP servers.',
+          },
+        },
+      },
+      async execute(args) {
+        const uid = getEffectiveUid(accountUser);
+        const all = resolveAllMcpServers(uid, session, Boolean(accountUser));
+        const connected = all.filter((s) => s.connected);
+        const disconnected = all.filter((s) => !s.connected);
+        return JSON.stringify(
+          {
+            signedIn: Boolean(accountUser),
+            totalAvailable: all.length,
+            connectedCount: connected.length,
+            customCount: all.filter((s) => s.isCustom).length,
+            connectedMcps: connected,
+            ...(args.include_disconnected ? { disconnectedMcps: disconnected } : {}),
+          },
+          null,
+          2,
+        );
       },
     });
 
@@ -697,13 +749,14 @@ export const mcpHubPlugin: CordisPlugin<{
       name: 'mcp_list_servers',
       category: 'mcp',
       isWrite: false,
-      description: 'List all 16 integrated MCP servers (GitHub, Google Tools, Vercel, etc.), connection state, and available tools.',
+      description: 'List all integrated and custom MCP servers, connection state, and available tools.',
       parameters: {
         type: Type.OBJECT,
         properties: {},
       },
       async execute() {
-        const servers = resolveMcpServers(session, Boolean(accountUser));
+        const uid = getEffectiveUid(accountUser);
+        const servers = resolveAllMcpServers(uid, session, Boolean(accountUser));
         return JSON.stringify({ signedIn: Boolean(accountUser), count: servers.length, servers }, null, 2);
       },
     });

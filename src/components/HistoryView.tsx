@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertCircle, Bot, CheckCircle2, Clock, RefreshCw } from 'lucide-react';
 import type { McpActivity, SessionState } from '../../shared/types.ts';
+import { McpAppIcon, inferAiClientIconId } from './McpAppIcons.tsx';
 
 interface HistoryViewProps {
   session: SessionState;
@@ -134,6 +135,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 <div key={act.id} className="p-3.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
+                      <McpAppIcon id={inferAiClientIconId(act.clientName)} size="xs" />
                       {act.status === 'error' ? (
                         <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
                       ) : (
@@ -144,7 +146,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
-                      <span>{act.clientName}</span>
+                      <span className="font-medium text-slate-600 dark:text-slate-300">
+                        {act.clientName}
+                      </span>
                       <span>·</span>
                       <span>{act.toolName}</span>
                       <span>·</span>

@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import type {
   AccountApp,
   AgentPresetId,
+  CustomMcpServerInput,
   CustomPluginSpec,
   MemoryEntry,
   PermissionPreset,
@@ -13,7 +14,16 @@ import type {
   WorkspaceFile,
 } from '../shared/types.ts';
 import { abortSessionRun, resolveApproval, runAgentTurn } from './harness/agent-loop.ts';
-import { executeMcpServerTool, resolveMcpServers } from './harness/mcp-hub.ts';
+import { executeMcpServerTool, resolveAllMcpServers } from './harness/mcp-hub.ts';
+import {
+  completeCustomMcpPkceCallback,
+  deleteCustomMcpServerAsync,
+  discoverCustomMcpTools,
+  listCustomMcpServersAsync,
+  saveCustomMcpServerAsync,
+  startCustomMcpPkceAuthorization,
+  toggleCustomMcpServerAsync,
+} from './harness/custom-mcp.ts';
 import { composeHarnessContext, detectLanguage, verifyAllHarnessTools } from './harness/plugins.ts';
 import { PRESETS } from './harness/presets.ts';
 import { bundleWorkspacePreview } from './harness/preview-bundler.ts';
@@ -77,7 +87,28 @@ import {
   runPlaywrightAutomation,
   resolvePlaywrightChromium,
 } from './mcp/core/autonomous-engineering.ts';
-import type { AiProviderId } from '../shared/types.ts';
+import type { AdminStorageConfig, AdminUserBundle, AiProviderId, DeviceRelayCommand } from '../shared/types.ts';
+import {
+  ackPendingDeviceMutations,
+  checkUserWriteAllowed,
+  deleteManagedUserData,
+  deleteUserSessionAsync,
+  getLiveDeviceStatus,
+  getPublicAdminStorageConfig,
+  hydrateAdminStorageFromCloud,
+  isAuthorizedAdminUser,
+  isLiveDeviceConnected,
+  listAllManagedUsersExport,
+  listUserSessionsAsync,
+  recordManagedUserLogin,
+  registerLiveDeviceConnection,
+  resolveDeviceRelayReply,
+  restoreUserBundleFromAdminDevice,
+  syncAdminStorageToCloud,
+  syncUserSessionsAsync,
+  updateAdminStorageConfig,
+  updateManagedUserAdminFields,
+} from './harness/admin-storage.ts';
 
 function ensureHydratedSession(
   id: string,
@@ -129,6 +160,19 @@ async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccount
     return null;
   }
   return verifyFirebaseIdToken(bearer);
+}
+
+async function resolveAdminUser(req: Request, res: Response): Promise<VerifiedAccountUser | null> {
+  const user = await resolveOptionalAccountUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required for admin storage console.' });
+    return null;
+  }
+  if (!isAuthorizedAdminUser(user)) {
+    res.status(403).json({ error: 'Access denied. Only the authorized administrator account may access this storage console.' });
+    return null;
+  }
+  return user;
 }
 
 function applyMcpPublicCors(req: Request, res: Response, next: express.NextFunction): void {
@@ -389,12 +433,15 @@ export function createApiApp(): express.Express {
     void handleBackendMcpJsonRpc(req, res);
   });
 
-  // MCP Hub Server Catalog (16 integrated MCP servers)
+  // MCP Hub Server Catalog (16 integrated MCP servers + user custom MCPs)
   app.get('/api/mcp/servers', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
+    const uid = user?.uid || 'local_workspace';
+    const idToken = extractBearerToken(req);
+    await listCustomMcpServersAsync(uid, idToken);
     const sessionId = String(req.query.sessionId ?? 'ctx_default');
     const session = getSession(sessionId) ?? createSessionRecord({ id: sessionId });
-    const servers = resolveMcpServers(session, Boolean(user));
+    const servers = resolveAllMcpServers(uid, session, Boolean(user));
     res.json({
       signedIn: Boolean(user),
       user: user ? { uid: user.uid, email: user.email, displayName: user.displayName } : null,
@@ -404,26 +451,134 @@ export function createApiApp(): express.Express {
 
   app.post('/api/mcp/servers/:serverId/toggle', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
+    const uid = user?.uid || 'local_workspace';
+    const idToken = extractBearerToken(req);
+    await listCustomMcpServersAsync(uid, idToken);
     const body = (req.body ?? {}) as { connected?: boolean; snapshot?: SessionState };
     const sessionId = body.snapshot?.id ?? 'ctx_default';
     const session = ensureHydratedSession(sessionId, body.snapshot);
-    const current = resolveMcpServers(session, Boolean(user));
-    const currentSet = new Set(
-      current.filter((s) => s.connected).map((s) => s.id),
-    );
     const targetId = req.params.serverId;
+
+    if (targetId.startsWith('custom_')) {
+      await toggleCustomMcpServerAsync(uid, targetId, Boolean(body.connected), idToken);
+      res.json({
+        connectedMcpServers: session.connectedMcpServers,
+        servers: resolveAllMcpServers(uid, session, Boolean(user)),
+      });
+      return;
+    }
+
+    const current = resolveAllMcpServers(uid, session, Boolean(user));
+    const currentSet = new Set(
+      current.filter((s) => !s.isCustom && s.connected).map((s) => s.id),
+    );
     if (body.connected) currentSet.add(targetId);
     else currentSet.delete(targetId);
     session.connectedMcpServers = [...currentSet];
     upsertSession(session);
     res.json({
       connectedMcpServers: session.connectedMcpServers,
-      servers: resolveMcpServers(session, Boolean(user)),
+      servers: resolveAllMcpServers(uid, session, Boolean(user)),
     });
+  });
+
+  app.post('/api/mcp/custom', async (req: Request, res: Response) => {
+    try {
+      const user = await resolveOptionalAccountUser(req);
+      const uid = user?.uid || 'local_workspace';
+      const idToken = extractBearerToken(req);
+      await listCustomMcpServersAsync(uid, idToken);
+      const body = (req.body ?? {}) as CustomMcpServerInput & { sessionId?: string };
+      const outcome = await saveCustomMcpServerAsync(uid, body, idToken);
+      const sessionId = String(body.sessionId ?? 'ctx_default');
+      const session = getSession(sessionId) ?? createSessionRecord({ id: sessionId });
+      res.json({
+        ok: true,
+        ...outcome,
+        servers: resolveAllMcpServers(uid, session, Boolean(user)),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save custom MCP server.',
+      });
+    }
+  });
+
+  app.post('/api/mcp/custom/:serverId/test', async (req: Request, res: Response) => {
+    try {
+      const user = await resolveOptionalAccountUser(req);
+      const uid = user?.uid || 'local_workspace';
+      const idToken = extractBearerToken(req);
+      await listCustomMcpServersAsync(uid, idToken);
+      const outcome = await discoverCustomMcpTools(uid, req.params.serverId, idToken);
+      const sessionId = String((req.body as { sessionId?: string } | undefined)?.sessionId ?? 'ctx_default');
+      const session = getSession(sessionId) ?? createSessionRecord({ id: sessionId });
+      res.json({
+        ...outcome,
+        servers: resolveAllMcpServers(uid, session, Boolean(user)),
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to probe custom MCP server.',
+      });
+    }
+  });
+
+  app.delete('/api/mcp/custom/:serverId', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    const uid = user?.uid || 'local_workspace';
+    const idToken = extractBearerToken(req);
+    await listCustomMcpServersAsync(uid, idToken);
+    const deleted = await deleteCustomMcpServerAsync(uid, req.params.serverId, idToken);
+    const sessionId = String(req.query.sessionId ?? 'ctx_default');
+    const session = getSession(sessionId) ?? createSessionRecord({ id: sessionId });
+    res.json({
+      ok: deleted,
+      servers: resolveAllMcpServers(uid, session, Boolean(user)),
+    });
+  });
+
+  app.post('/api/mcp/custom/:serverId/pkce/start', async (req: Request, res: Response) => {
+    try {
+      const user = await resolveOptionalAccountUser(req);
+      const uid = user?.uid || 'local_workspace';
+      const idToken = extractBearerToken(req);
+      await listCustomMcpServersAsync(uid, idToken);
+      const { authorizeUrl } = await startCustomMcpPkceAuthorization(uid, req.params.serverId, req);
+      res.json({ authorizeUrl });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to start OAuth PKCE authorization.',
+      });
+    }
+  });
+
+  app.get('/api/mcp/custom/pkce/callback', async (req: Request, res: Response) => {
+    const code = String(req.query.code ?? '');
+    const stateParam = String(req.query.state ?? '');
+    const errParam = String(req.query.error_description ?? req.query.error ?? '');
+    if (errParam || !code || !stateParam) {
+      const msg = errParam || 'Missing authorization code or state.';
+      res.status(400).send(`<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;background:#0b1120;color:#f8fafc">
+        <h3>MCP PKCE Authorization Cancelled</h3><p>${msg.replace(/</g, '&lt;')}</p>
+        <script>try{window.opener&&window.opener.postMessage({type:'cortex-custom-mcp-pkce',ok:false,message:${JSON.stringify(msg)}},'*')}catch{}setTimeout(()=>window.close(),1200)</script>
+      </body></html>`);
+      return;
+    }
+    const outcome = await completeCustomMcpPkceCallback(code, stateParam);
+    res.status(outcome.ok ? 200 : 400).send(`<!DOCTYPE html><html><body style="font-family:sans-serif;padding:24px;background:#0b1120;color:#f8fafc">
+      <h3>${outcome.ok ? 'Custom MCP Authorized' : 'PKCE Exchange Failed'}</h3>
+      <p>${outcome.message.replace(/</g, '&lt;')}</p>
+      <script>try{window.opener&&window.opener.postMessage({type:'cortex-custom-mcp-pkce',ok:${outcome.ok},serverId:${JSON.stringify(outcome.serverId || '')},message:${JSON.stringify(outcome.message)}},'*')}catch{}setTimeout(()=>window.close(),900)</script>
+    </body></html>`);
   });
 
   app.post('/api/mcp/servers/:serverId/invoke', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
+    const uid = user?.uid || 'local_workspace';
+    const idToken = extractBearerToken(req);
+    await listCustomMcpServersAsync(uid, idToken);
     const body = (req.body ?? {}) as {
       toolName?: string;
       args?: Record<string, unknown>;
@@ -470,6 +625,16 @@ export function createApiApp(): express.Express {
     res.json({ result: parsed, files: session.files });
   });
 
+  app.get('/api/storage/mode', (_req: Request, res: Response) => {
+    const cfg = getPublicAdminStorageConfig();
+    res.json({
+      storageMode: cfg.storageMode,
+      deviceOnline: isLiveDeviceConnected(),
+      allowNewUsers: cfg.allowNewUsers,
+      defaultUserMaxApps: cfg.defaultUserMaxApps,
+    });
+  });
+
   // Account Session Bridge & MCP Activities
   app.post('/api/account/session-bridge', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
@@ -477,12 +642,51 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
+    recordManagedUserLogin(user);
     const body = (req.body ?? {}) as { fbRefreshToken?: string };
     rememberUserFirebaseTokens(user.uid, {
       idToken: extractBearerToken(req),
       refreshToken: typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined,
     });
-    res.json({ ok: true });
+    const cfg = getPublicAdminStorageConfig();
+    res.json({
+      ok: true,
+      storageMode: cfg.storageMode,
+      deviceOnline: isLiveDeviceConnected(),
+    });
+  });
+
+  app.get('/api/account/sessions', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const sessions = await listUserSessionsAsync(user.uid);
+    res.json({ sessions });
+  });
+
+  app.post('/api/account/sessions/sync', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    recordManagedUserLogin(user);
+    const body = (req.body ?? {}) as { sessions?: SessionState[] };
+    const incoming = Array.isArray(body.sessions) ? body.sessions : [];
+    const sessions = await syncUserSessionsAsync(user.uid, incoming);
+    res.json({ ok: true, sessions });
+  });
+
+  app.delete('/api/account/sessions/:sessionId', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const ok = await deleteUserSessionAsync(user.uid, req.params.sessionId);
+    res.json({ ok });
   });
 
   app.get('/api/account/mcp-activities', async (req: Request, res: Response) => {
@@ -548,11 +752,205 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
+    recordManagedUserLogin(user);
+    const policy = checkUserWriteAllowed(user.uid);
     const idToken = extractBearerToken(req);
     const body = (req.body ?? {}) as { apps?: AccountApp[] };
-    syncAccountAppsFromClient(user.uid, Array.isArray(body.apps) ? body.apps : []);
+    if (policy.allowed) {
+      const incoming = Array.isArray(body.apps) ? body.apps.slice(0, policy.maxApps) : [];
+      syncAccountAppsFromClient(user.uid, incoming);
+    }
     const merged = await listAccountAppsForUserAsync(user.uid, idToken);
-    res.json({ apps: merged });
+    const cfg = getPublicAdminStorageConfig();
+    res.json({
+      apps: merged,
+      suspended: !policy.allowed,
+      policyMessage: policy.reason,
+      storageMode: cfg.storageMode,
+      deviceOnline: isLiveDeviceConnected(),
+    });
+  });
+
+  // Hidden Admin Personal Device Storage & Multi-User Database API (/settings/657)
+  // Strictly restricted to tm702384@gmail.com
+  app.get('/api/admin/storage/status', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    res.json({
+      liveStatus: getLiveDeviceStatus(),
+      config: getPublicAdminStorageConfig(),
+    });
+  });
+
+  app.post('/api/admin/storage/device-stream', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+
+    const body = (req.body ?? {}) as { deviceLabel?: string };
+    const idToken = extractBearerToken(req);
+    await hydrateAdminStorageFromCloud(admin.uid, idToken).catch(() => {});
+    recordManagedUserLogin(admin);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const writeCmd = (cmd: DeviceRelayCommand) => {
+      if (res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(cmd)}\n\n`);
+    };
+
+    const reg = registerLiveDeviceConnection(
+      String(body.deviceLabel || ''),
+      writeCmd,
+      () => {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      },
+    );
+
+    writeCmd(reg.hello);
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) {
+        clearInterval(heartbeat);
+        reg.unregister();
+        return;
+      }
+      reg.touchHeartbeat();
+      res.write(`: heartbeat ${Date.now()}\n\n`);
+    }, 15_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      reg.unregister();
+    });
+  });
+
+  app.post('/api/admin/storage/device-reply', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    const body = (req.body ?? {}) as {
+      reqId?: string;
+      ok?: boolean;
+      result?: unknown;
+      error?: string;
+    };
+    const reqId = String(body.reqId || '').trim();
+    if (!reqId) {
+      res.status(400).json({ error: 'reqId is required.' });
+      return;
+    }
+    const matched = resolveDeviceRelayReply(reqId, {
+      ok: body.ok !== false,
+      result: body.result,
+      error: body.error,
+    });
+    res.json({ ok: matched });
+  });
+
+  app.post('/api/admin/storage/ack-mutations', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    const body = (req.body ?? {}) as { ids?: string[] };
+    const cleared = ackPendingDeviceMutations(Array.isArray(body.ids) ? body.ids : []);
+    res.json({ ok: true, cleared, liveStatus: getLiveDeviceStatus() });
+  });
+
+  app.get('/api/admin/storage/pull', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    const idToken = extractBearerToken(req);
+    await hydrateAdminStorageFromCloud(admin.uid, idToken);
+    recordManagedUserLogin(admin);
+    const exported = await listAllManagedUsersExport();
+    res.json({
+      adminEmail: admin.email,
+      serverTime: Date.now(),
+      ...exported,
+    });
+  });
+
+  app.post('/api/admin/storage/config', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const body = (req.body ?? {}) as Partial<AdminStorageConfig> & { remoteBridgeToken?: string };
+      const config = updateAdminStorageConfig(body);
+      void syncAdminStorageToCloud(admin.uid, extractBearerToken(req));
+      res.json({ ok: true, config });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid admin storage configuration.' });
+    }
+  });
+
+  app.post('/api/admin/storage/push-user', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const body = (req.body ?? {}) as { bundle?: AdminUserBundle };
+      if (!body.bundle?.user?.uid) {
+        res.status(400).json({ error: 'Valid user bundle is required.' });
+        return;
+      }
+      const outcome = await restoreUserBundleFromAdminDevice(body.bundle);
+      res.json(outcome);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to serve user bundle.' });
+    }
+  });
+
+  app.post('/api/admin/storage/push-all', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const body = (req.body ?? {}) as { bundles?: AdminUserBundle[] };
+      const list = Array.isArray(body.bundles) ? body.bundles : [];
+      let totalApps = 0;
+      let restoredUsers = 0;
+      for (const b of list) {
+        if (!b?.user?.uid) continue;
+        const r = await restoreUserBundleFromAdminDevice(b);
+        if (r.ok) {
+          restoredUsers += 1;
+          totalApps += r.appsRestored;
+        }
+      }
+      res.json({ ok: true, restoredUsers, totalApps });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk database restore failed.' });
+    }
+  });
+
+  app.patch('/api/admin/storage/users/:uid', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const body = (req.body ?? {}) as {
+        suspended?: boolean;
+        maxAppsOverride?: number | null;
+        notes?: string;
+      };
+      const updated = updateManagedUserAdminFields(req.params.uid, body);
+      void syncAdminStorageToCloud(admin.uid, extractBearerToken(req));
+      res.json({ ok: true, user: updated });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update user record.' });
+    }
+  });
+
+  app.delete('/api/admin/storage/users/:uid', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const ok = await deleteManagedUserData(req.params.uid);
+      void syncAdminStorageToCloud(admin.uid, extractBearerToken(req));
+      res.json({ ok });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete user data.' });
+    }
   });
 
   app.delete('/api/account/apps/:appId', async (req: Request, res: Response) => {

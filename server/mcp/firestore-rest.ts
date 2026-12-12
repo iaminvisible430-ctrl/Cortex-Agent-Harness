@@ -13,6 +13,7 @@ interface GlobalBridgeState {
   config?: FirebaseAppletConfig;
   idTokenCache?: Map<string, { idToken: string; expiresAt: number }>;
   refreshTokenCache?: Map<string, string>;
+  restQuotaCooldownUntil?: number;
 }
 
 const g = globalThis as unknown as { __cortexFirestoreBridge?: GlobalBridgeState };
@@ -20,6 +21,27 @@ if (!g.__cortexFirestoreBridge) {
   g.__cortexFirestoreBridge = {};
 }
 const bridge = g.__cortexFirestoreBridge;
+
+function isRestQuotaCooldownActive(): boolean {
+  return Boolean(bridge.restQuotaCooldownUntil && Date.now() < bridge.restQuotaCooldownUntil);
+}
+
+async function handleRestWriteQuotaCheck(res: Response): Promise<boolean> {
+  if (res.ok) return true;
+  if (res.status === 429) {
+    bridge.restQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
+    return false;
+  }
+  try {
+    const bodyText = await res.clone().text();
+    if (/RESOURCE_EXHAUSTED|quota limit exceeded|quota exceeded/i.test(bodyText)) {
+      bridge.restQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
+    }
+  } catch {
+    // ignore read failure
+  }
+  return false;
+}
 
 function getFirebaseConfig(): FirebaseAppletConfig {
   if (bridge.config) return bridge.config;
@@ -220,6 +242,7 @@ export async function saveAccountAppToFirestoreRest(
   app: AccountApp,
   idToken: string,
 ): Promise<boolean> {
+  if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
   if (!base || !idToken) return false;
   const cleanId = sanitizeDocId(app.id);
@@ -242,13 +265,29 @@ export async function saveAccountAppToFirestoreRest(
       boundedFiles[k] = v;
     }
 
+    const nextName = (app.name || 'Untitled App').slice(0, 120);
+    const nextDesc = (app.description || '').slice(0, 600);
+    const nextEntry = (app.entryFile || 'index.html').slice(0, 128);
+    const nextSource = app.source === 'cortex' || app.source === 'manual' ? app.source : 'mcp';
+
+    if (exists && existingDoc?.fields) {
+      const f = existingDoc.fields;
+      const unchanged =
+        fromFirestoreValue(f.name) === nextName &&
+        fromFirestoreValue(f.description) === nextDesc &&
+        fromFirestoreValue(f.entryFile) === nextEntry &&
+        fromFirestoreValue(f.source) === nextSource &&
+        JSON.stringify(fromFirestoreValue(f.files) ?? {}) === JSON.stringify(boundedFiles);
+      if (unchanged) return true;
+    }
+
     const fields: Record<string, FirestoreValue> = {
       id: { stringValue: cleanId },
       ownerId: { stringValue: uid },
-      name: { stringValue: (app.name || 'Untitled App').slice(0, 120) },
-      description: { stringValue: (app.description || '').slice(0, 600) },
-      entryFile: { stringValue: (app.entryFile || 'index.html').slice(0, 128) },
-      source: { stringValue: app.source === 'cortex' || app.source === 'manual' ? app.source : 'mcp' },
+      name: { stringValue: nextName },
+      description: { stringValue: nextDesc },
+      entryFile: { stringValue: nextEntry },
+      source: { stringValue: nextSource },
       files: toFirestoreValue(boundedFiles),
     };
 
@@ -281,7 +320,7 @@ export async function saveAccountAppToFirestoreRest(
         ],
       }),
     });
-    return writeRes.ok;
+    return await handleRestWriteQuotaCheck(writeRes);
   } catch {
     return false;
   }
@@ -352,6 +391,7 @@ export async function saveMcpActivityToFirestoreRest(
   activity: McpActivity,
   idToken: string,
 ): Promise<boolean> {
+  if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
   if (!base || !idToken) return false;
   const cleanId = sanitizeDocId(activity.id);
@@ -393,7 +433,7 @@ export async function saveMcpActivityToFirestoreRest(
         ],
       }),
     });
-    return res.ok;
+    return await handleRestWriteQuotaCheck(res);
   } catch {
     return false;
   }
@@ -520,7 +560,7 @@ export async function saveSealedProviderRecordToFirestoreRest(
         ],
       }),
     });
-    return writeRes.ok;
+    return await handleRestWriteQuotaCheck(writeRes);
   } catch {
     return false;
   }
@@ -626,7 +666,7 @@ export async function saveSealedCustomRecordToFirestoreRest(
         ],
       }),
     });
-    return writeRes.ok;
+    return await handleRestWriteQuotaCheck(writeRes);
   } catch {
     return false;
   }

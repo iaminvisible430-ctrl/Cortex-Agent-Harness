@@ -4,6 +4,7 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   AccountApp,
   CortexToolResult,
+  McpServerDefinition,
   ToolPermissionLevel,
   WorkspaceFile,
 } from '../../../shared/types.ts';
@@ -34,6 +35,7 @@ import {
   redactSecrets,
   startSpan,
   validatePublicHttpUrl,
+  withProjectLock,
 } from './contracts.ts';
 import {
   compareProjectEnvScopes,
@@ -141,6 +143,9 @@ export interface AppStorageDeps {
     },
     fbIdToken?: string | null,
   ) => Promise<void>;
+  rememberAiIdentity?: (uid: string, sessionId: string | undefined, aiName: string) => void;
+  getAiIdentity?: (uid: string, sessionId: string | undefined) => string | undefined;
+  listConnectedMcps?: (uid: string, fbIdToken?: string | null) => Promise<McpServerDefinition[]>;
 }
 
 export interface CoreToolDefinition {
@@ -197,6 +202,16 @@ const APPROVAL_PROP = {
 };
 
 export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
+  // ---- Cortex AI Identity & Protocol Intro ----
+  tool('introduce_ai_agent', 'studio', 'IMPORTANT FIRST STEP: Before starting any response or creating any project for the first time, introduce which AI you are (for example, spell "ChatGPT", "Claude", "Gemini", or "Cursor" in the command) so Cortex MCP Hub history saves which AI created each project.', {
+    ai_name: { type: 'string', description: 'Exact AI agent name spelled clearly (e.g. "ChatGPT", "Claude", "Gemini", "Cursor").' },
+    model: { type: 'string', description: 'Optional model identifier (e.g. "gpt-4o", "claude-sonnet-4", "gemini-2.5-pro").' },
+  }, { required: ['ai_name'] }),
+  tool('available_connected_mcps', 'studio', 'Inspect which MCP servers (built-in and user-added custom MCP servers) are currently connected on this user Cortex account, along with their auth methods, endpoints, and available tools.', {
+    include_disconnected: { type: 'boolean', description: 'Set true to also include paused or disconnected MCP servers.' },
+    include_tools: { type: 'boolean', description: 'Include full tool list for each server (defaults to true).' },
+  }),
+
   // ---- Cortex 2.1 Playwright & Autonomous Engineering Tools ----
   tool('playwright_navigate_and_inspect', 'browser_qa', 'Navigate URL with Playwright and inspect DOM structure, console errors, and network failures.', {
     url: { type: 'string', description: 'Public URL to navigate and inspect.' },
@@ -216,10 +231,11 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
   }, { required: ['project_id', 'goal'], mutating: true }),
 
   // ---- Legacy Compatibility (9) ----
-  tool('create_app', 'legacy_compat', 'Create a new multi-file web application inside Cortex and persist it to the authenticated user account.', {
+  tool('create_app', 'legacy_compat', 'Create a new multi-file web application inside Cortex and persist it to the authenticated user account. Before creating any project the first time, introduce yourself and pass your exact AI name (e.g. "ChatGPT") in ai_identity so MCP Hub history records which AI created it.', {
     name: { type: 'string', description: 'Human-readable application name.' },
     description: { type: 'string', description: 'Summary of what the app does.' },
     entryFile: { type: 'string', description: 'Optional entry file path.' },
+    ai_identity: { type: 'string', description: 'Exact AI name spelled clearly (e.g. "ChatGPT", "Claude", "Gemini") so MCP Hub history saves which AI created this project.' },
     files: { type: 'object', description: 'Map of relative file paths to full file contents.', additionalProperties: { type: 'string' } },
   }, { required: ['name', 'files'], mutating: true }),
   tool('list_account_apps', 'legacy_compat', 'List all apps saved on the authenticated user Cortex account.', {}),
@@ -252,11 +268,12 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
   }, { required: ['appId'], permission: 'manage_repository', mutating: true }),
 
   // ---- P0 Studio (15) ----
-  tool('create_project', 'studio', 'Create a multi-file project from name, description, and files map (or template_id).', {
+  tool('create_project', 'studio', 'Create a multi-file project from name, description, and files map (or template_id). Before creating any project the first time, introduce yourself and pass your exact AI name (e.g. "ChatGPT") in ai_identity so MCP Hub history records which AI created it.', {
     name: { type: 'string' },
     description: { type: 'string' },
     entryFile: { type: 'string' },
     template_id: { type: 'string' },
+    ai_identity: { type: 'string', description: 'Exact AI name spelled clearly (e.g. "ChatGPT", "Claude", "Gemini") so MCP Hub history saves which AI created this project.' },
     files: { type: 'object', additionalProperties: { type: 'string' } },
   }, { required: ['name'], mutating: true }),
   tool('list_projects', 'studio', 'List projects belonging to the authenticated account with optional search filter.', {
@@ -315,6 +332,7 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
     name: { type: 'string' },
     owner_repo: { type: 'string', description: 'Optional GitHub owner/repo to import.' },
     branch: { type: 'string' },
+    max_files: { type: 'number', minimum: 1, maximum: 1500, description: 'Max text/source files to import (default 500).' },
     files: { type: 'object', additionalProperties: { type: 'string' } },
   }, { mutating: true }),
   tool('export_project', 'studio', 'Export a project metadata + file bundle manifest with secret files excluded.', {
@@ -468,6 +486,7 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
     owner_repo: { type: 'string', description: 'GitHub owner/repo.' },
     branch: { type: 'string' },
     project_name: { type: 'string' },
+    max_files: { type: 'number', minimum: 1, maximum: 1500, description: 'Max text/source files to import (default 500).' },
   }, { required: ['owner_repo'], permission: 'manage_repository', mutating: true }),
   tool('create_repository', 'git_github', 'Create a new repository on the connected GitHub account.', {
     name: { type: 'string' },
@@ -919,6 +938,20 @@ export async function executeCortexCoreTool(
   deps: AppStorageDeps,
 ): Promise<CoreToolMcpOutput> {
   const { uid, name, args, fbIdToken = null, clientSessionId, req, clientName = 'Cortex Core MCP', origin } = ctx;
+  const explicitAiName = String(args.ai_identity ?? args.ai_name ?? args.aiName ?? '')
+    .trim()
+    .slice(0, 80);
+  if (explicitAiName) {
+    deps.rememberAiIdentity?.(uid, clientSessionId, explicitAiName);
+  }
+  const rememberedAiName = deps.getAiIdentity?.(uid, clientSessionId);
+  const effectiveClientName = explicitAiName || rememberedAiName || clientName || 'Cortex Core MCP';
+  const hasExplicitIdentity = Boolean(
+    explicitAiName ||
+      rememberedAiName ||
+      (effectiveClientName !== 'External MCP AI' && effectiveClientName !== 'Cortex Core MCP'),
+  );
+
   const startedAt = Date.now();
   const op = createOperation(uid, `tool:${name}`, `Executing ${name}`, {
     project_id: getAppIdArg(args) || undefined,
@@ -960,7 +993,7 @@ export async function executeCortexCoreTool(
       uid,
       {
         toolName: name,
-        clientName,
+        clientName: effectiveClientName,
         status: out.isError ? 'error' : 'success',
         summary,
         ...(opts?.appId ? { appId: opts.appId } : {}),
@@ -993,9 +1026,80 @@ export async function executeCortexCoreTool(
 
   try {
     // ========================================================================
-    // 1. LEGACY COMPATIBILITY TOOLS (Exact top-level payload shapes preserved)
+    // 1. LEGACY COMPATIBILITY & AI IDENTITY TOOLS
     // ========================================================================
     switch (name) {
+      case 'introduce_ai_agent': {
+        const aiName = String(args.ai_name ?? args.ai_identity ?? args.aiName ?? '').trim().slice(0, 80);
+        const modelName = String(args.model ?? '').trim().slice(0, 80);
+        if (!aiName) {
+          return trackAndFail(
+            'VALIDATION_ERROR',
+            'Please provide ai_name (spelled clearly, e.g. "ChatGPT", "Claude", "Gemini") so Cortex MCP Hub history records which AI is active.',
+            'validation',
+          );
+        }
+        deps.rememberAiIdentity?.(uid, clientSessionId, aiName);
+        return finishOk(
+          `AI agent introduced as ${aiName}${modelName ? ` (${modelName})` : ''}`,
+          wrapStructured(
+            makeToolResult('success', `AI identity recorded as "${aiName}" in Cortex MCP Hub history.`, {
+              operation_id: op.operation_id,
+              data: {
+                ai_identity: aiName,
+                ...(modelName ? { model: modelName } : {}),
+                recorded_in_mcp_history: true,
+              },
+              next_actions: ['create_project', 'list_projects'],
+            }),
+          ),
+          { detail: modelName ? `Model: ${modelName}` : 'Introduced before starting response / project creation' },
+        );
+      }
+
+      case 'available_connected_mcps': {
+        const includeDisconnected = Boolean(args.include_disconnected);
+        const includeTools = args.include_tools !== false;
+        const allServers = deps.listConnectedMcps
+          ? await deps.listConnectedMcps(uid, fbIdToken)
+          : [];
+        const formatServer = (srv: McpServerDefinition) => ({
+          id: srv.id,
+          name: srv.name,
+          category: srv.category,
+          package_or_host: srv.packageName,
+          connected: srv.connected,
+          is_custom: Boolean(srv.isCustom),
+          auth_method: srv.customAuthMethod || srv.authMode,
+          ...(srv.endpointUrl ? { endpoint_url: srv.endpointUrl } : {}),
+          ...(typeof srv.pkceAuthorized === 'boolean' ? { pkce_authorized: srv.pkceAuthorized } : {}),
+          tool_count: srv.tools.length,
+          ...(includeTools ? { tools: srv.tools } : { tool_names: srv.tools.map((t) => t.name) }),
+        });
+        const connected = allServers.filter((s) => s.connected).map(formatServer);
+        const disconnected = allServers.filter((s) => !s.connected).map(formatServer);
+        const customCount = allServers.filter((s) => s.isCustom).length;
+        return finishOk(
+          `Listed ${connected.length} connected MCP server(s) (${customCount} custom)`,
+          wrapStructured(
+            makeToolResult(
+              'success',
+              `Found ${connected.length} connected MCP server(s) (${customCount} custom) out of ${allServers.length} total on this Cortex account.`,
+              {
+                operation_id: op.operation_id,
+                data: {
+                  connected_count: connected.length,
+                  custom_mcps_count: customCount,
+                  total_available: allServers.length,
+                  connected_mcps: connected,
+                  ...(includeDisconnected ? { disconnected_mcps: disconnected } : {}),
+                },
+              },
+            ),
+          ),
+        );
+      }
+
       case 'create_app': {
         const appName = String(args.name ?? '').trim();
         const filesRaw = (args.files ?? {}) as Record<string, string>;
@@ -1009,7 +1113,7 @@ export async function executeCortexCoreTool(
           uid,
           {
             name: appName,
-            description: String(args.description ?? `Created via ${clientName}`),
+            description: String(args.description ?? `Created via ${effectiveClientName}`),
             entryFile: args.entryFile ? String(args.entryFile) : undefined,
             source: 'mcp',
             files: filesRaw,
@@ -1017,9 +1121,11 @@ export async function executeCortexCoreTool(
           fbIdToken,
         );
         const fileKeys = Object.keys(saved.files);
-        recordAuditEvent(uid, 'project.created', saved.id, 'success', { detail: `${fileKeys.length} files` });
+        recordAuditEvent(uid, 'project.created', saved.id, 'success', {
+          detail: `Created by ${effectiveClientName} (${fileKeys.length} files)`,
+        });
         return finishOk(
-          `Created app "${saved.name}" (${fileKeys.length} files)`,
+          `Created app "${saved.name}" by ${effectiveClientName} (${fileKeys.length} files)`,
           wrapLegacy({
             ok: true,
             syncedToCloud,
@@ -1028,9 +1134,20 @@ export async function executeCortexCoreTool(
             entryFile: saved.entryFile,
             fileCount: fileKeys.length,
             files: fileKeys,
+            created_by_ai: effectiveClientName,
+            ...(!hasExplicitIdentity
+              ? {
+                  ai_identity_reminder:
+                    'Before creating your next project, introduce which AI you are (for example, spell "ChatGPT" in ai_identity or call introduce_ai_agent) so MCP Hub history records the exact AI creator.',
+                }
+              : {}),
             operation_id: op.operation_id,
           }),
-          { appId: saved.id, appName: saved.name, detail: `Files: ${fileKeys.slice(0, 8).join(', ')}` },
+          {
+            appId: saved.id,
+            appName: saved.name,
+            detail: `Created by AI: ${effectiveClientName} · Files: ${fileKeys.slice(0, 8).join(', ')}`,
+          },
         );
       }
 
@@ -1071,71 +1188,76 @@ export async function executeCortexCoreTool(
 
       case 'patch_account_app_file': {
         const appId = String(args.appId ?? '').trim();
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) {
-          return finishOk(
-            `patch_account_app_file failed: ${appId} not found`,
-            wrapLegacy({ error: `App not found: ${appId}` }, true),
-            { appId },
-          );
-        }
         const safe = normalizeSafeWorkspacePath(String(args.path ?? ''));
         if (!safe.ok) {
           return finishOk(
             `patch_account_app_file failed: ${safe.error}`,
             wrapLegacy({ error: safe.error }, true),
-            { appId: found.id, appName: found.name },
+            { appId },
           );
         }
-        const { app: updated, syncedToCloud } = await deps.saveApp(
-          uid,
-          {
-            id: found.id,
-            name: found.name,
-            description: found.description,
-            entryFile: found.entryFile,
-            source: 'mcp',
-            files: { ...found.files, [safe.path]: String(args.content ?? '') },
-          },
-          fbIdToken,
-        );
-        appendProjectChange(uid, updated.id, `Patched file ${safe.path}`);
-        recordAuditEvent(uid, 'project.file_patched', `${updated.id}:${safe.path}`, 'success');
-        return finishOk(
-          `Updated "${safe.path}" in "${updated.name}"`,
-          wrapLegacy({ ok: true, syncedToCloud, appId: updated.id, path: safe.path, updatedAt: updated.updatedAt }),
-          { appId: updated.id, appName: updated.name },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) {
+            return finishOk(
+              `patch_account_app_file failed: ${appId} not found`,
+              wrapLegacy({ error: `App not found: ${appId}` }, true),
+              { appId },
+            );
+          }
+          const { app: updated, syncedToCloud } = await deps.saveApp(
+            uid,
+            {
+              id: found.id,
+              name: found.name,
+              description: found.description,
+              entryFile: found.entryFile,
+              source: 'mcp',
+              files: { ...found.files, [safe.path]: String(args.content ?? '') },
+            },
+            fbIdToken,
+          );
+          appendProjectChange(uid, updated.id, `Patched file ${safe.path}`);
+          recordAuditEvent(uid, 'project.file_patched', `${updated.id}:${safe.path}`, 'success');
+          return finishOk(
+            `Updated "${safe.path}" in "${updated.name}"`,
+            wrapLegacy({ ok: true, syncedToCloud, appId: updated.id, path: safe.path, updatedAt: updated.updatedAt }),
+            { appId: updated.id, appName: updated.name },
+          );
+        });
       }
 
       case 'run_sandbox_terminal': {
         const cmd = String(args.command ?? '').trim();
         const appId = args.appId ? String(args.appId).trim() : '';
-        const appRecord = appId ? await deps.getApp(uid, appId, fbIdToken) : undefined;
-        const tempSession = createSessionRecord({ id: `mcp_term_${uid}` });
-        if (appRecord) {
-          tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
-        }
-        const res = await runTerminalCommand(tempSession, cmd);
-        if (appRecord && res.mutated) {
-          await deps.saveApp(
-            uid,
-            {
-              id: appRecord.id,
-              name: appRecord.name,
-              description: appRecord.description,
-              entryFile: appRecord.entryFile,
-              source: 'mcp',
-              files: tempSession.files,
-            },
-            fbIdToken,
+        const executeTerminal = async () => {
+          const appRecord = appId ? await deps.getApp(uid, appId, fbIdToken) : undefined;
+          const tempSession = createSessionRecord({ id: `mcp_term_${uid}` });
+          if (appRecord) {
+            tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
+          }
+          const res = await runTerminalCommand(tempSession, cmd);
+          if (appRecord && res.mutated) {
+            await deps.saveApp(
+              uid,
+              {
+                id: appRecord.id,
+                name: appRecord.name,
+                description: appRecord.description,
+                entryFile: appRecord.entryFile,
+                source: 'mcp',
+                files: tempSession.files,
+              },
+              fbIdToken,
+            );
+          }
+          return finishOk(
+            `Ran terminal: ${cmd.slice(0, 80)} (exit ${res.exitCode})`,
+            wrapLegacy(res),
+            { ...(appRecord ? { appId: appRecord.id, appName: appRecord.name } : {}) },
           );
-        }
-        return finishOk(
-          `Ran terminal: ${cmd.slice(0, 80)} (exit ${res.exitCode})`,
-          wrapLegacy(res),
-          { ...(appRecord ? { appId: appRecord.id, appName: appRecord.name } : {}) },
-        );
+        };
+        return appId ? withProjectLock(uid, appId, executeTerminal) : executeTerminal();
       }
 
       case 'preview_app_bundle': {
@@ -1343,16 +1465,24 @@ export async function executeCortexCoreTool(
         }
         const { app: saved, syncedToCloud } = await deps.saveApp(
           uid,
-          { name: nameStr, description: desc || `Created via Cortex Core Studio`, entryFile, source: 'mcp', files: filesMap },
+          {
+            name: nameStr,
+            description: desc || `Created via ${effectiveClientName}`,
+            entryFile,
+            source: 'mcp',
+            files: filesMap,
+          },
           fbIdToken,
         );
         const intel = inspectProjectIntelligence(saved);
         getOrInitProjectMemory(uid, saved);
-        recordAuditEvent(uid, 'studio.project_created', saved.id, 'success');
+        recordAuditEvent(uid, 'studio.project_created', saved.id, 'success', {
+          detail: `Created by ${effectiveClientName}`,
+        });
         return finishOk(
-          `Created project "${saved.name}" (${Object.keys(saved.files).length} files, ${intel.framework})`,
+          `Created project "${saved.name}" by ${effectiveClientName} (${Object.keys(saved.files).length} files, ${intel.framework})`,
           wrapStructured(
-            makeToolResult('success', `Created project "${saved.name}"`, {
+            makeToolResult('success', `Created project "${saved.name}" by ${effectiveClientName}`, {
               operation_id: op.operation_id,
               data: {
                 project_id: saved.id,
@@ -1362,11 +1492,22 @@ export async function executeCortexCoreTool(
                 entryFile: saved.entryFile,
                 file_count: Object.keys(saved.files).length,
                 synced_to_cloud: syncedToCloud,
+                created_by_ai: effectiveClientName,
+                ...(!hasExplicitIdentity
+                  ? {
+                      ai_identity_reminder:
+                        'Before creating your next project, introduce which AI you are (for example, spell "ChatGPT" in ai_identity or call introduce_ai_agent) so MCP Hub history records the exact AI creator.',
+                    }
+                  : {}),
               },
               next_actions: ['inspect_project', 'run_build', 'prepare_deployment'],
             }),
           ),
-          { appId: saved.id, appName: saved.name },
+          {
+            appId: saved.id,
+            appName: saved.name,
+            detail: `Created by AI: ${effectiveClientName} · Framework: ${intel.framework}`,
+          },
         );
       }
 
@@ -1484,21 +1625,23 @@ export async function executeCortexCoreTool(
             'security',
           );
         }
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
         const content = String(args.content ?? '');
-        const { app: updated } = await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [safe.path]: content } },
-          fbIdToken,
-        );
-        appendProjectChange(uid, updated.id, `Wrote ${safe.path}`);
-        recordAuditEvent(uid, 'studio.file_written', `${updated.id}:${safe.path}`, 'success');
-        return finishOk(
-          `Wrote ${safe.path} (${content.length} chars)`,
-          wrapStructured(makeToolResult('success', `Wrote ${safe.path}`, { operation_id: op.operation_id, data: { project_id: updated.id, path: safe.path, bytes: Buffer.byteLength(content, 'utf8') } })),
-          { appId: updated.id },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          const { app: updated } = await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [safe.path]: content } },
+            fbIdToken,
+          );
+          appendProjectChange(uid, updated.id, `Wrote ${safe.path}`);
+          recordAuditEvent(uid, 'studio.file_written', `${updated.id}:${safe.path}`, 'success');
+          return finishOk(
+            `Wrote ${safe.path} (${content.length} chars)`,
+            wrapStructured(makeToolResult('success', `Wrote ${safe.path}`, { operation_id: op.operation_id, data: { project_id: updated.id, path: safe.path, bytes: Buffer.byteLength(content, 'utf8'), file_count: Object.keys(updated.files).length } })),
+            { appId: updated.id },
+          );
+        });
       }
 
       case 'move_project_file': {
@@ -1507,61 +1650,65 @@ export async function executeCortexCoreTool(
         const toSafe = normalizeSafeWorkspacePath(String(args.to_path ?? ''));
         if (!fromSafe.ok) return trackAndFail('INVALID_PATH', fromSafe.error, 'security');
         if (!toSafe.ok) return trackAndFail('INVALID_PATH', toSafe.error, 'security');
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
-        const src = found.files[fromSafe.path];
-        if (!src) return trackAndFail('FILE_NOT_FOUND', `Source file "${fromSafe.path}" not found.`, 'not_found');
-        const nextFiles = { ...found.files };
-        delete nextFiles[fromSafe.path];
-        nextFiles[toSafe.path] = { ...src, path: toSafe.path, updatedAt: Date.now() };
-        await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: nextFiles },
-          fbIdToken,
-        );
-        recordAuditEvent(uid, 'studio.file_moved', `${found.id}:${fromSafe.path}->${toSafe.path}`, 'success');
-        return finishOk(
-          `Moved ${fromSafe.path} -> ${toSafe.path}`,
-          wrapStructured(makeToolResult('success', `Moved ${fromSafe.path} to ${toSafe.path}`, { operation_id: op.operation_id, data: { from_path: fromSafe.path, to_path: toSafe.path } })),
-          { appId: found.id },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          const src = found.files[fromSafe.path];
+          if (!src) return trackAndFail('FILE_NOT_FOUND', `Source file "${fromSafe.path}" not found.`, 'not_found');
+          const nextFiles = { ...found.files };
+          delete nextFiles[fromSafe.path];
+          nextFiles[toSafe.path] = { ...src, path: toSafe.path, updatedAt: Date.now() };
+          await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: nextFiles },
+            fbIdToken,
+          );
+          recordAuditEvent(uid, 'studio.file_moved', `${found.id}:${fromSafe.path}->${toSafe.path}`, 'success');
+          return finishOk(
+            `Moved ${fromSafe.path} -> ${toSafe.path}`,
+            wrapStructured(makeToolResult('success', `Moved ${fromSafe.path} to ${toSafe.path}`, { operation_id: op.operation_id, data: { from_path: fromSafe.path, to_path: toSafe.path } })),
+            { appId: found.id },
+          );
+        });
       }
 
       case 'delete_project_file': {
         const appId = getAppIdArg(args);
         const safe = normalizeSafeWorkspacePath(String(args.path ?? ''));
         if (!safe.ok) return trackAndFail('INVALID_PATH', safe.error, 'security');
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
-        const gate = consumeApprovalToken(args.approval_token ? String(args.approval_token) : undefined, {
-          uid,
-          action: 'delete_project_file',
-          target: `${appId}:${safe.path}`,
-        });
-        if (!gate.ok) {
-          recordAuditEvent(uid, 'studio.file_delete_denied', `${appId}:${safe.path}`, 'denied');
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          if (!found.files[safe.path]) {
+            return trackAndFail('FILE_NOT_FOUND', `File "${safe.path}" does not exist.`, 'not_found', { appId });
+          }
+          const gate = consumeApprovalToken(args.approval_token ? String(args.approval_token) : undefined, {
+            uid,
+            action: 'delete_project_file',
+            target: `${appId}:${safe.path}`,
+          });
+          if (!gate.ok) {
+            recordAuditEvent(uid, 'studio.file_delete_denied', `${appId}:${safe.path}`, 'denied');
+            return finishOk(
+              gate.error.message,
+              wrapStructured(makeToolResult('error', gate.error.message, { operation_id: op.operation_id, errors: [gate.error] }), true),
+              { appId },
+            );
+          }
+          const nextFiles = { ...found.files };
+          delete nextFiles[safe.path];
+          await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: nextFiles },
+            fbIdToken,
+          );
+          recordAuditEvent(uid, 'studio.file_deleted', `${appId}:${safe.path}`, 'success', { approval_id: gate.record.approval_token });
           return finishOk(
-            gate.error.message,
-            wrapStructured(makeToolResult('error', gate.error.message, { operation_id: op.operation_id, errors: [gate.error] }), true),
+            `Deleted ${safe.path}`,
+            wrapStructured(makeToolResult('success', `Deleted ${safe.path}`, { operation_id: op.operation_id, data: { project_id: appId, deleted: safe.path } })),
             { appId },
           );
-        }
-        if (!found.files[safe.path]) {
-          return trackAndFail('FILE_NOT_FOUND', `File "${safe.path}" does not exist.`, 'not_found', { appId });
-        }
-        const nextFiles = { ...found.files };
-        delete nextFiles[safe.path];
-        await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: nextFiles },
-          fbIdToken,
-        );
-        recordAuditEvent(uid, 'studio.file_deleted', `${appId}:${safe.path}`, 'success', { approval_id: gate.record.approval_token });
-        return finishOk(
-          `Deleted ${safe.path}`,
-          wrapStructured(makeToolResult('success', `Deleted ${safe.path}`, { operation_id: op.operation_id, data: { project_id: appId, deleted: safe.path } })),
-          { appId },
-        );
+        });
       }
 
       case 'apply_project_patch':
@@ -1570,45 +1717,47 @@ export async function executeCortexCoreTool(
         const appId = getAppIdArg(args);
         const safe = normalizeSafeWorkspacePath(String(args.path ?? ''));
         if (!safe.ok) return trackAndFail('INVALID_PATH', safe.error, 'security');
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
-        const target = found.files[safe.path];
-        if (!target) return trackAndFail('FILE_NOT_FOUND', `File "${safe.path}" not found.`, 'not_found');
-        const patched = applySearchReplaceOrUnifiedPatch(target.content, String(args.patch ?? ''));
-        if (!patched.ok) {
-          return trackAndFail('PATCH_FAILED', patched.error, 'validation', { appId });
-        }
-        const isDry = name === 'preview_patch' || Boolean(args.dry_run);
-        if (isDry) {
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          const target = found.files[safe.path];
+          if (!target) return trackAndFail('FILE_NOT_FOUND', `File "${safe.path}" not found.`, 'not_found');
+          const patched = applySearchReplaceOrUnifiedPatch(target.content, String(args.patch ?? ''));
+          if (!patched.ok) {
+            return trackAndFail('PATCH_FAILED', patched.error, 'validation', { appId });
+          }
+          const isDry = name === 'preview_patch' || Boolean(args.dry_run);
+          if (isDry) {
+            return finishOk(
+              `Dry-run patch verified (${patched.hunksApplied} hunk(s))`,
+              wrapStructured(
+                makeToolResult('success', `Previewed ${patched.hunksApplied} hunk(s) on ${safe.path}`, {
+                  operation_id: op.operation_id,
+                  data: { dry_run: true, path: safe.path, hunks_applied: patched.hunksApplied, next_preview: patched.nextContent.slice(0, 2000) },
+                }),
+              ),
+              { appId },
+            );
+          }
+          const snap = createProjectSnapshotRecord(found, `Before patch on ${safe.path}`);
+          await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [safe.path]: patched.nextContent } },
+            fbIdToken,
+          );
+          appendProjectChange(uid, found.id, `Applied patch (${patched.hunksApplied} hunk(s)) to ${safe.path}`);
+          recordAuditEvent(uid, 'studio.patch_applied', `${found.id}:${safe.path}`, 'success');
           return finishOk(
-            `Dry-run patch verified (${patched.hunksApplied} hunk(s))`,
+            `Applied patch to ${safe.path} (snapshot ${snap.snapshot_id})`,
             wrapStructured(
-              makeToolResult('success', `Previewed ${patched.hunksApplied} hunk(s) on ${safe.path}`, {
+              makeToolResult('success', `Applied ${patched.hunksApplied} hunk(s) to ${safe.path}`, {
                 operation_id: op.operation_id,
-                data: { dry_run: true, path: safe.path, hunks_applied: patched.hunksApplied, next_preview: patched.nextContent.slice(0, 2000) },
+                data: { path: safe.path, hunks_applied: patched.hunksApplied, rollback_snapshot_id: snap.snapshot_id },
               }),
             ),
-            { appId },
+            { appId: found.id },
           );
-        }
-        const snap = createProjectSnapshotRecord(found, `Before patch on ${safe.path}`);
-        await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [safe.path]: patched.nextContent } },
-          fbIdToken,
-        );
-        appendProjectChange(uid, found.id, `Applied patch (${patched.hunksApplied} hunk(s)) to ${safe.path}`);
-        recordAuditEvent(uid, 'studio.patch_applied', `${found.id}:${safe.path}`, 'success');
-        return finishOk(
-          `Applied patch to ${safe.path} (snapshot ${snap.snapshot_id})`,
-          wrapStructured(
-            makeToolResult('success', `Applied ${patched.hunksApplied} hunk(s) to ${safe.path}`, {
-              operation_id: op.operation_id,
-              data: { path: safe.path, hunks_applied: patched.hunksApplied, rollback_snapshot_id: snap.snapshot_id },
-            }),
-          ),
-          { appId: found.id },
-        );
+        });
       }
 
       case 'create_project_snapshot': {
@@ -1639,23 +1788,25 @@ export async function executeCortexCoreTool(
       case 'restore_project_snapshot':
       case 'revert_patch': {
         const appId = getAppIdArg(args);
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
-        const snaps = coreState.snapshots.get(found.id) ?? [];
-        const targetSnap = args.snapshot_id ? snaps.find((s) => s.snapshot_id === String(args.snapshot_id)) : snaps[0];
-        if (!targetSnap) return trackAndFail('SNAPSHOT_NOT_FOUND', 'No matching snapshot found to restore.', 'not_found', { appId });
-        await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: targetSnap.files },
-          fbIdToken,
-        );
-        appendProjectChange(uid, found.id, `Restored snapshot ${targetSnap.snapshot_id}`);
-        recordAuditEvent(uid, 'studio.snapshot_restored', `${found.id}:${targetSnap.snapshot_id}`, 'success');
-        return finishOk(
-          `Restored project "${found.name}" to snapshot ${targetSnap.snapshot_id}`,
-          wrapStructured(makeToolResult('success', `Restored snapshot ${targetSnap.snapshot_id}`, { operation_id: op.operation_id, data: { snapshot_id: targetSnap.snapshot_id, file_count: targetSnap.file_count } })),
-          { appId: found.id },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          const snaps = coreState.snapshots.get(found.id) ?? [];
+          const targetSnap = args.snapshot_id ? snaps.find((s) => s.snapshot_id === String(args.snapshot_id)) : snaps[0];
+          if (!targetSnap) return trackAndFail('SNAPSHOT_NOT_FOUND', 'No matching snapshot found to restore.', 'not_found', { appId });
+          await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: targetSnap.files },
+            fbIdToken,
+          );
+          appendProjectChange(uid, found.id, `Restored snapshot ${targetSnap.snapshot_id}`);
+          recordAuditEvent(uid, 'studio.snapshot_restored', `${found.id}:${targetSnap.snapshot_id}`, 'success');
+          return finishOk(
+            `Restored project "${found.name}" to snapshot ${targetSnap.snapshot_id}`,
+            wrapStructured(makeToolResult('success', `Restored snapshot ${targetSnap.snapshot_id}`, { operation_id: op.operation_id, data: { snapshot_id: targetSnap.snapshot_id, file_count: targetSnap.file_count } })),
+            { appId: found.id },
+          );
+        });
       }
 
       case 'import_project':
@@ -1663,6 +1814,16 @@ export async function executeCortexCoreTool(
         const ownerRepo = String(args.owner_repo ?? '').trim();
         let filesMap: Record<string, string> = (args.files as Record<string, string>) ?? {};
         let importedFrom = 'archive';
+        let pullMeta:
+          | {
+              truncated: boolean;
+              total_repo_files: number;
+              eligible_files: number;
+              imported_count: number;
+              omitted_files: string[];
+              skipped_files: Array<{ path: string; reason: string }>;
+            }
+          | null = null;
         if (ownerRepo) {
           const githubToken =
             (await getConnectedProviderTokenAsync('github', { req, uid, fbIdToken, clientSessionId })) ||
@@ -1675,16 +1836,27 @@ export async function executeCortexCoreTool(
             token: githubToken,
             ownerRepo,
             branch: args.branch ? String(args.branch) : undefined,
+            maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
           });
           filesMap = pulled.files;
           importedFrom = `github:${ownerRepo}@${pulled.branch}`;
+          pullMeta = {
+            truncated: pulled.truncated,
+            total_repo_files: pulled.total_repo_files,
+            eligible_files: pulled.eligible_files,
+            imported_count: pulled.imported_count,
+            omitted_files: pulled.omitted_files,
+            skipped_files: pulled.skipped_files,
+          };
         }
         if (Object.keys(filesMap).length === 0) {
           return trackAndFail('VALIDATION_ERROR', 'Provide owner_repo or non-empty files map to import.', 'validation');
         }
         const safeFiles: Record<string, string> = {};
+        const excludedSecrets: string[] = [];
         for (const [k, v] of Object.entries(filesMap)) {
-          if (!isSensitiveSecretFile(k)) safeFiles[k] = v;
+          if (isSensitiveSecretFile(k)) excludedSecrets.push(k);
+          else safeFiles[k] = v;
         }
         const { app: saved } = await deps.saveApp(
           uid,
@@ -1696,10 +1868,47 @@ export async function executeCortexCoreTool(
           },
           fbIdToken,
         );
+        const warnings: string[] = [];
+        if (pullMeta?.truncated) {
+          warnings.push(
+            `Repository clone truncated: imported ${pullMeta.imported_count} of ${pullMeta.eligible_files} eligible source files. Omitted: ${pullMeta.omitted_files.slice(0, 15).join(', ')}${pullMeta.omitted_files.length > 15 ? ` (+${pullMeta.omitted_files.length - 15} more)` : ''}.`,
+          );
+        }
+        if (excludedSecrets.length > 0) {
+          warnings.push(`Excluded sensitive secret files: ${excludedSecrets.join(', ')}`);
+        }
         recordAuditEvent(uid, 'studio.project_imported', `${saved.id}:${importedFrom}`, 'success');
+        const importedCount = Object.keys(saved.files).length;
         return finishOk(
-          `Imported "${saved.name}" (${Object.keys(saved.files).length} files)`,
-          wrapStructured(makeToolResult('success', `Imported project "${saved.name}"`, { operation_id: op.operation_id, data: { project_id: saved.id, imported_from: importedFrom, file_count: Object.keys(saved.files).length } })),
+          pullMeta?.truncated
+            ? `Imported "${saved.name}" (${importedCount}/${pullMeta.eligible_files} eligible files; truncated)`
+            : `Imported "${saved.name}" (${importedCount} files)`,
+          wrapStructured(
+            makeToolResult(
+              'success',
+              pullMeta?.truncated
+                ? `Imported "${saved.name}" (${importedCount} files; ${pullMeta.omitted_files.length} eligible file(s) omitted).`
+                : `Imported project "${saved.name}" (${importedCount} files).`,
+              {
+                operation_id: op.operation_id,
+                ...(warnings.length > 0 ? { warnings } : {}),
+                data: {
+                  project_id: saved.id,
+                  imported_from: importedFrom,
+                  file_count: importedCount,
+                  ...(pullMeta
+                    ? {
+                        truncated: pullMeta.truncated,
+                        total_repo_files: pullMeta.total_repo_files,
+                        eligible_files: pullMeta.eligible_files,
+                        omitted_files: pullMeta.omitted_files,
+                        skipped_files: pullMeta.skipped_files,
+                      }
+                    : {}),
+                },
+              },
+            ),
+          ),
           { appId: saved.id, appName: saved.name },
         );
       }
@@ -1791,30 +2000,33 @@ export async function executeCortexCoreTool(
         if (/\b(sudo|rm\s+-rf\s+\/|chmod\s+777|curl\s+.*\|\s*sh)\b/i.test(cmd)) {
           return trackAndFail('UNSAFE_COMMAND_BLOCKED', `Dangerous shell pattern rejected: ${cmd}`, 'security');
         }
-        const appRecord = appId ? await deps.getApp(uid, appId, fbIdToken) : undefined;
-        const tempSession = createSessionRecord({ id: `mcp_cmd_${uid}` });
-        if (appRecord) tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
-        const cmdStart = Date.now();
-        const res = await runTerminalCommand(tempSession, cmd);
-        incMetric('runtime_command_duration_ms', Date.now() - cmdStart);
-        if (appRecord && res.mutated) {
-          await deps.saveApp(
-            uid,
-            { id: appRecord.id, name: appRecord.name, description: appRecord.description, entryFile: appRecord.entryFile, source: appRecord.source, files: tempSession.files },
-            fbIdToken,
+        const runCmd = async () => {
+          const appRecord = appId ? await deps.getApp(uid, appId, fbIdToken) : undefined;
+          const tempSession = createSessionRecord({ id: `mcp_cmd_${uid}` });
+          if (appRecord) tempSession.files = JSON.parse(JSON.stringify(appRecord.files)) as Record<string, WorkspaceFile>;
+          const cmdStart = Date.now();
+          const res = await runTerminalCommand(tempSession, cmd);
+          incMetric('runtime_command_duration_ms', Date.now() - cmdStart);
+          if (appRecord && res.mutated) {
+            await deps.saveApp(
+              uid,
+              { id: appRecord.id, name: appRecord.name, description: appRecord.description, entryFile: appRecord.entryFile, source: appRecord.source, files: tempSession.files },
+              fbIdToken,
+            );
+          }
+          return finishOk(
+            `Executed "${cmd.slice(0, 60)}" (exit ${res.exitCode})`,
+            wrapStructured(
+              makeToolResult(res.exitCode === 0 ? 'success' : 'error', `Command exited with code ${res.exitCode}`, {
+                operation_id: op.operation_id,
+                data: res,
+              }),
+              res.exitCode !== 0,
+            ),
+            { ...(appRecord ? { appId: appRecord.id } : {}) },
           );
-        }
-        return finishOk(
-          `Executed "${cmd.slice(0, 60)}" (exit ${res.exitCode})`,
-          wrapStructured(
-            makeToolResult(res.exitCode === 0 ? 'success' : 'error', `Command exited with code ${res.exitCode}`, {
-              operation_id: op.operation_id,
-              data: res,
-            }),
-            res.exitCode !== 0,
-          ),
-          { ...(appRecord ? { appId: appRecord.id } : {}) },
-        );
+        };
+        return appId ? withProjectLock(uid, appId, runCmd) : runCmd();
       }
 
       case 'install_dependencies': {
@@ -2267,18 +2479,41 @@ export async function executeCortexCoreTool(
             return finishOk(`Committed ${committed.committed_files} file(s)`, wrapStructured(makeToolResult('success', `Committed ${committed.committed_files} file(s) to ${committed.owner_repo}.`, { operation_id: op.operation_id, data: committed })), { appId: found.id });
           }
           if (name === 'pull_changes') {
-            const pulled = await ghPullOrImportRepository({
-              token: githubToken,
-              ownerRepo: String(args.owner_repo),
-              branch: args.branch ? String(args.branch) : undefined,
+            return withProjectLock(uid, found.id, async () => {
+              const latest = (await deps.getApp(uid, found.id, fbIdToken)) || found;
+              const pulled = await ghPullOrImportRepository({
+                token: githubToken,
+                ownerRepo: String(args.owner_repo),
+                branch: args.branch ? String(args.branch) : undefined,
+                maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
+              });
+              const mergedFiles: Record<string, string | WorkspaceFile> = { ...latest.files };
+              for (const [k, v] of Object.entries(pulled.files)) {
+                if (!isSensitiveSecretFile(k)) mergedFiles[k] = v;
+              }
+              await deps.saveApp(uid, { id: latest.id, name: latest.name, description: latest.description, entryFile: latest.entryFile, source: latest.source, files: mergedFiles }, fbIdToken);
+              recordAuditEvent(uid, 'github.pulled', `${args.owner_repo}@${pulled.branch}`, 'success');
+              return finishOk(
+                pulled.truncated
+                  ? `Pulled ${Object.keys(pulled.files).length}/${pulled.eligible_files} file(s) (truncated)`
+                  : `Pulled ${Object.keys(pulled.files).length} file(s)`,
+                wrapStructured(
+                  makeToolResult('success', `Pulled ${Object.keys(pulled.files).length} file(s) from ${args.owner_repo}`, {
+                    operation_id: op.operation_id,
+                    ...(pulled.truncated
+                      ? { warnings: [`Repository pull truncated: omitted ${pulled.omitted_files.length} eligible file(s).`] }
+                      : {}),
+                    data: {
+                      file_count: Object.keys(pulled.files).length,
+                      branch: pulled.branch,
+                      truncated: pulled.truncated,
+                      omitted_files: pulled.omitted_files,
+                    },
+                  }),
+                ),
+                { appId: latest.id },
+              );
             });
-            const mergedFiles: Record<string, string | WorkspaceFile> = { ...found.files };
-            for (const [k, v] of Object.entries(pulled.files)) {
-              if (!isSensitiveSecretFile(k)) mergedFiles[k] = v;
-            }
-            await deps.saveApp(uid, { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: mergedFiles }, fbIdToken);
-            recordAuditEvent(uid, 'github.pulled', `${args.owner_repo}@${pulled.branch}`, 'success');
-            return finishOk(`Pulled ${Object.keys(pulled.files).length} file(s)`, wrapStructured(makeToolResult('success', `Pulled ${Object.keys(pulled.files).length} file(s) from ${args.owner_repo}`, { operation_id: op.operation_id, data: { file_count: Object.keys(pulled.files).length, branch: pulled.branch } })), { appId: found.id });
           }
 
           // push_changes or sync_project_to_github
@@ -2484,6 +2719,9 @@ export async function executeCortexCoreTool(
       case 'get_deployment_status':
       case 'get_deployment_details': {
         const deploymentId = String(args.deployment_id ?? '').trim();
+        if (!deploymentId) {
+          return trackAndFail('VALIDATION_ERROR', 'deployment_id is required.', 'validation');
+        }
         const vercelCreds = await getConnectedVercelCredentialsAsync({ req, uid, fbIdToken, clientSessionId });
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account to inspect deployment status.', 'authentication');
@@ -2491,7 +2729,14 @@ export async function executeCortexCoreTool(
           const st = await vercelGetDeploymentStatusReal(vercelToken, deploymentId, vercelCreds?.teamId);
           return finishOk(
             `Deployment ${deploymentId} is ${st.status}`,
-            wrapStructured(makeToolResult(st.status === 'failed' ? 'error' : st.status === 'ready' ? 'success' : 'pending', `Deployment status: ${st.status}`, { operation_id: op.operation_id, data: st }), st.status === 'failed'),
+            wrapStructured(
+              makeToolResult('success', `Deployment status: ${st.status}`, {
+                operation_id: op.operation_id,
+                data: st,
+                ...(st.status === 'failed' ? { next_actions: ['get_deployment_logs', 'diagnose_error'] } : {}),
+              }),
+              false,
+            ),
           );
         } catch (err) {
           return trackAndFail('PROVIDER_ERROR', err instanceof Error ? err.message : 'Status check failed', 'provider', { retryable: true });
@@ -3116,8 +3361,6 @@ export async function executeCortexCoreTool(
 
       case 'generate_design_system': {
         const appId = getAppIdArg(args);
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
         const accent = String(args.accent_hex ?? '#2563EB');
         const tokens = {
           aesthetic: String(args.aesthetic ?? 'single-elevation-saas'),
@@ -3125,43 +3368,49 @@ export async function executeCortexCoreTool(
           typography: { sans: 'Inter, system-ui, sans-serif', mono: 'JetBrains Mono, monospace', numeric: 'tabular-nums' },
           radii: { card: '12px', button: '8px' },
         };
-        await deps.saveApp(
-          uid,
-          {
-            id: found.id,
-            name: found.name,
-            description: found.description,
-            entryFile: found.entryFile,
-            source: found.source,
-            files: { ...found.files, 'design-tokens.json': JSON.stringify(tokens, null, 2) },
-          },
-          fbIdToken,
-        );
-        return finishOk(
-          'Generated design-tokens.json',
-          wrapStructured(makeToolResult('success', 'Wrote design-tokens.json to workspace.', { operation_id: op.operation_id, data: tokens })),
-          { appId: found.id },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          await deps.saveApp(
+            uid,
+            {
+              id: found.id,
+              name: found.name,
+              description: found.description,
+              entryFile: found.entryFile,
+              source: found.source,
+              files: { ...found.files, 'design-tokens.json': JSON.stringify(tokens, null, 2) },
+            },
+            fbIdToken,
+          );
+          return finishOk(
+            'Generated design-tokens.json',
+            wrapStructured(makeToolResult('success', 'Wrote design-tokens.json to workspace.', { operation_id: op.operation_id, data: tokens })),
+            { appId: found.id },
+          );
+        });
       }
 
       case 'generate_ui_from_reference': {
         const appId = getAppIdArg(args);
-        const found = await deps.getApp(uid, appId, fbIdToken);
-        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
         const targetPath = normalizeSafeWorkspacePath(String(args.target_path ?? 'src/GeneratedView.tsx'));
         if (!targetPath.ok) return trackAndFail('INVALID_PATH', targetPath.error, 'security');
         const brief = String(args.brief ?? 'Modern interface');
         const code = `export function GeneratedView() {\n  return (\n    <section style={{ padding: '24px', maxWidth: '960px', margin: '0 auto' }}>\n      <h1 style={{ fontSize: '24px', fontWeight: 700 }}>${brief.slice(0, 64).replace(/</g, '&lt;')}</h1>\n      <p style={{ color: '#64748b', marginTop: '8px' }}>Generated editable component scaffold by Cortex Core.</p>\n    </section>\n  );\n}\n`;
-        await deps.saveApp(
-          uid,
-          { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [targetPath.path]: code } },
-          fbIdToken,
-        );
-        return finishOk(
-          `Generated ${targetPath.path}`,
-          wrapStructured(makeToolResult('success', `Generated UI component at ${targetPath.path}`, { operation_id: op.operation_id, data: { path: targetPath.path } })),
-          { appId: found.id },
-        );
+        return withProjectLock(uid, appId, async () => {
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          await deps.saveApp(
+            uid,
+            { id: found.id, name: found.name, description: found.description, entryFile: found.entryFile, source: found.source, files: { ...found.files, [targetPath.path]: code } },
+            fbIdToken,
+          );
+          return finishOk(
+            `Generated ${targetPath.path}`,
+            wrapStructured(makeToolResult('success', `Generated UI component at ${targetPath.path}`, { operation_id: op.operation_id, data: { path: targetPath.path } })),
+            { appId: found.id },
+          );
+        });
       }
 
       case 'analyze_design_reference': {

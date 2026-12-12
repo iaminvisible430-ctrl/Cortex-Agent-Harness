@@ -118,10 +118,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     icon: React.ComponentType<{ className?: string }>;
     mobileOnly?: boolean;
   }> = [
+    { id: 'mcp', label: 'MCP Hub', icon: Server },
     { id: 'chat', label: 'Chat', icon: MessageSquare, mobileOnly: true },
     { id: 'explore', label: 'Explore', icon: Compass },
     { id: 'terminal', label: 'Terminal', icon: Terminal },
-    { id: 'mcp', label: 'MCP Hub', icon: Server },
     { id: 'library', label: 'Library', icon: Layers },
     { id: 'files', label: 'Files', icon: FolderOpen },
     { id: 'history', label: 'History', icon: History },
@@ -134,7 +134,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           type="button"
           onClick={() => {
-            onSelectTab('chat');
+            onSelectTab('mcp');
             if (isMobileDrawer) onCloseMobile();
           }}
           className="flex min-h-[44px] items-center gap-2.5 cursor-pointer"

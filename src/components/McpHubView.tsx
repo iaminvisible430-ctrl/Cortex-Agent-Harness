@@ -13,19 +13,23 @@ import {
   Lock,
   LogIn,
   LogOut,
+  MessageSquare,
   Play,
   Plus,
+  RefreshCw,
   Search,
-  Server,
   ShieldCheck,
   Trash2,
   Unlock,
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
+import { CUSTOM_MCP_LOGO_OPTIONS, McpAppIcon, inferAiClientIconId } from './McpAppIcons.tsx';
 import { getProviderClientHeaders, useProviderOAuth } from '../lib/oauthPopup.ts';
 import type {
   AccountApp,
+  CustomMcpAuthMethod,
+  CustomMcpServerInput,
   McpActivity,
   McpServerDefinition,
   McpTokenMeta,
@@ -58,6 +62,8 @@ interface McpHubViewProps {
   onOpenAppInWorkspace: (app: AccountApp) => Promise<void>;
   onDeleteApp: (appId: string) => Promise<void>;
   onSyncAccountApps?: () => Promise<void>;
+  onRefreshMcpServers?: () => Promise<void>;
+  onOpenChat?: () => void;
 }
 
 export const McpHubView: React.FC<McpHubViewProps> = ({
@@ -79,8 +85,11 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   onOpenAppInWorkspace,
   onDeleteApp,
   onSyncAccountApps,
+  onRefreshMcpServers,
+  onOpenChat,
 }) => {
   const [search, setSearch] = useState('');
+  const [serverFilter, setServerFilter] = useState<'all' | 'connected' | 'paused'>('all');
   const [tokenLabel, setTokenLabel] = useState('');
   const [clientTarget, setClientTarget] = useState<'claude' | 'gemini' | 'gpt' | 'universal'>('claude');
   const [snippetTab, setSnippetTab] = useState<'claude' | 'gemini' | 'gpt'>('claude');
@@ -115,6 +124,30 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const [aiTesting, setAiTesting] = useState<string | null>(null);
   const [aiTestResult, setAiTestResult] = useState<{ provider: string; ok: boolean; message: string } | null>(null);
 
+  // Custom MCP Server Modal & Management State
+  const [showAddCustomModal, setShowAddCustomModal] = useState(false);
+  const [customForm, setCustomForm] = useState<CustomMcpServerInput>({
+    name: '',
+    endpointUrl: '',
+    description: '',
+    category: 'Custom MCP',
+    logoId: 'custom-bolt',
+    logoUrl: '',
+    authMethod: 'pkce',
+    clientId: '',
+    clientSecret: '',
+    authorizationUrl: '',
+    tokenUrl: '',
+    scopes: 'mcp:tools',
+    bearerToken: '',
+    apiKeyHeader: 'X-API-Key',
+    apiKeyValue: '',
+  });
+  const [savingCustomMcp, setSavingCustomMcp] = useState(false);
+  const [customMcpError, setCustomMcpError] = useState<string | null>(null);
+  const [customMcpNotice, setCustomMcpNotice] = useState<string | null>(null);
+  const [customBusyId, setCustomBusyId] = useState<string | null>(null);
+
   React.useEffect(() => {
     let mounted = true;
     async function loadAiVault() {
@@ -141,6 +174,145 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     void loadAiVault();
     return () => { mounted = false; };
   }, [authUser]);
+
+  React.useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string; ok?: boolean; message?: string } | null;
+      if (payload?.type === 'cortex-custom-mcp-pkce') {
+        setCustomMcpNotice(payload.message || (payload.ok ? 'PKCE authorization connected.' : 'PKCE failed.'));
+        if (!payload.ok && payload.message) setCustomMcpError(payload.message);
+        void onRefreshMcpServers?.();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [onRefreshMcpServers]);
+
+  const resetCustomMcpForm = () => {
+    setCustomForm({
+      name: '',
+      endpointUrl: '',
+      description: '',
+      category: 'Custom MCP',
+      logoId: 'custom-bolt',
+      logoUrl: '',
+      authMethod: 'pkce',
+      clientId: '',
+      clientSecret: '',
+      authorizationUrl: '',
+      tokenUrl: '',
+      scopes: 'mcp:tools',
+      bearerToken: '',
+      apiKeyHeader: 'X-API-Key',
+      apiKeyValue: '',
+    });
+    setCustomMcpError(null);
+  };
+
+  const handleSaveCustomMcp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCustomMcp(true);
+    setCustomMcpError(null);
+    setCustomMcpNotice(null);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const res = await fetch('/api/mcp/custom', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ ...customForm, sessionId: session.id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        discoveredOk?: boolean;
+        server?: McpServerDefinition;
+      };
+      if (!res.ok) {
+        setCustomMcpError(data.error || 'Could not save custom MCP server.');
+        return;
+      }
+      await onRefreshMcpServers?.();
+      setShowAddCustomModal(false);
+      resetCustomMcpForm();
+      setCustomMcpNotice(
+        data.discoveredOk
+          ? `Added "${data.server?.name}" and discovered ${data.server?.tools.length ?? 0} tool(s).`
+          : `Saved "${data.server?.name}". ${data.error ? `Note: ${data.error}` : ''}`,
+      );
+    } catch (err) {
+      setCustomMcpError(err instanceof Error ? err.message : 'Network error saving custom MCP.');
+    } finally {
+      setSavingCustomMcp(false);
+    }
+  };
+
+  const handleDiscoverCustomMcp = async (serverId: string) => {
+    setCustomBusyId(serverId);
+    setCustomMcpNotice(null);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const res = await fetch(`/api/mcp/custom/${encodeURIComponent(serverId)}/test`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ sessionId: session.id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        tools?: Array<{ name: string }>;
+        error?: string;
+      };
+      await onRefreshMcpServers?.();
+      setCustomMcpNotice(
+        data.ok
+          ? `Discovered ${data.tools?.length ?? 0} live tool(s) from custom MCP.`
+          : data.error || 'Discovery could not reach endpoint.',
+      );
+    } finally {
+      setCustomBusyId(null);
+    }
+  };
+
+  const handleDeleteCustomMcp = async (serverId: string) => {
+    setCustomBusyId(serverId);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      await fetch(`/api/mcp/custom/${encodeURIComponent(serverId)}?sessionId=${encodeURIComponent(session.id)}`, {
+        method: 'DELETE',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      await onRefreshMcpServers?.();
+    } finally {
+      setCustomBusyId(null);
+    }
+  };
+
+  const handleStartCustomPkce = async (serverId: string) => {
+    setCustomBusyId(serverId);
+    setCustomMcpNotice(null);
+    try {
+      const token = authUser ? await authUser.getIdToken() : null;
+      const res = await fetch(`/api/mcp/custom/${encodeURIComponent(serverId)}/pkce/start`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as { authorizeUrl?: string; error?: string };
+      if (!res.ok || !data.authorizeUrl) {
+        setCustomMcpNotice(data.error || 'Could not start PKCE authorization.');
+        return;
+      }
+      window.open(data.authorizeUrl, 'cortex_custom_mcp_pkce', 'width=560,height=680,noopener=no');
+    } finally {
+      setCustomBusyId(null);
+    }
+  };
 
   const handleSaveAiVault = async (provider: 'gemini' | 'openai' | 'claude' | 'custom') => {
     setAiLoading(true);
@@ -394,17 +566,24 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
 
   const filteredServers = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return mcpServers;
-    return mcpServers.filter(
-      (s) =>
+    return mcpServers.filter((s) => {
+      if (serverFilter === 'connected' && !s.connected) return false;
+      if (serverFilter === 'paused' && s.connected) return false;
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         s.category.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.tools.some((t) => t.name.toLowerCase().includes(q)),
-    );
-  }, [mcpServers, search]);
+        s.tools.some((t) => t.name.toLowerCase().includes(q))
+      );
+    });
+  }, [mcpServers, search, serverFilter]);
 
   const connectedCount = mcpServers.filter((s) => s.connected).length;
+  const totalToolCount = useMemo(
+    () => mcpServers.reduce((acc, s) => acc + (s.connected ? s.tools.length : 0), 0),
+    [mcpServers],
+  );
 
   const copyText = (key: string, text: string) => {
     void navigator.clipboard.writeText(text);
@@ -483,59 +662,130 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-7">
       <div className="mx-auto max-w-5xl space-y-6 sm:space-y-8">
         {/* Header & Google Sign-In Status */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-5 dark:border-slate-800">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-5 dark:border-slate-800">
           <div>
-            <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-              MCP Hub &amp; Backend Apps
+            <div className="font-mono text-[11px] font-medium text-[#6D5DF6] dark:text-[#A78BFA]">
+              Cortex | Development Model Context Protocol Panel
+            </div>
+            <h1 className="mt-1 font-display text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+              MCP Hub &amp; App Creation
             </h1>
             <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              {connectedCount} of {mcpServers.length} MCP servers active — connect GitHub, Google Tools, Vercel Deployment, and external AI agents to your account.
+              <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
+                {connectedCount}/{mcpServers.length}
+              </span>{' '}
+              MCP servers connected ·{' '}
+              <span className="font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200">
+                {totalToolCount}
+              </span>{' '}
+              active tools ready for Gemini, ChatGPT, Claude, or any PKCE AI client.
             </p>
           </div>
 
-          {authUser ? (
-            <div className="flex w-full sm:w-auto items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 dark:border-slate-800 dark:bg-[#111827]">
-              <div className="flex min-w-0 items-center gap-3">
-                {authUser.photoURL ? (
-                  <img
-                    src={authUser.photoURL}
-                    alt={authUser.displayName || 'Account'}
-                    className="h-7 w-7 shrink-0 rounded-full object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#ECE8FF] text-xs font-semibold text-[#6D5DF6]">
-                    {(authUser.displayName || authUser.email || 'U')[0]?.toUpperCase()}
-                  </span>
-                )}
-                <div className="min-w-0 text-xs">
-                  <div className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                    {authUser.displayName || 'Signed in'}
-                  </div>
-                  <div className="truncate text-[11px] text-slate-400">{authUser.email}</div>
-                </div>
-              </div>
+          <div className="flex w-full sm:w-auto flex-wrap items-center gap-2.5">
+            {onOpenChat && (
               <button
                 type="button"
-                onClick={() => void onSignOut()}
-                className="inline-flex min-h-[38px] sm:min-h-0 shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+                onClick={onOpenChat}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
               >
-                <LogOut className="h-3 w-3" />
-                <span>Sign out</span>
+                <MessageSquare className="h-3.5 w-3.5 text-[#7C68EE]" />
+                <span>Open Agent Chat</span>
               </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              disabled={authLoading}
-              onClick={() => void onSignIn()}
-              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
-            >
-              <LogIn className="h-3.5 w-3.5" />
-              <span>{authLoading ? 'Signing in...' : 'Sign in with Google to Unlock MCPs'}</span>
-            </button>
-          )}
+            )}
+
+            {authUser ? (
+              <div className="flex flex-1 sm:flex-initial items-center justify-between sm:justify-start gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2 dark:border-slate-800 dark:bg-[#111827]">
+                <div className="flex min-w-0 items-center gap-3">
+                  {authUser.photoURL ? (
+                    <img
+                      src={authUser.photoURL}
+                      alt={authUser.displayName || 'Account'}
+                      className="h-7 w-7 shrink-0 rounded-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#ECE8FF] text-xs font-semibold text-[#6D5DF6]">
+                      {(authUser.displayName || authUser.email || 'U')[0]?.toUpperCase()}
+                    </span>
+                  )}
+                  <div className="min-w-0 text-xs">
+                    <div className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                      {authUser.displayName || 'Signed in'}
+                    </div>
+                    <div className="truncate text-[11px] text-slate-400">{authUser.email}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void onSignOut()}
+                  className="inline-flex min-h-[38px] sm:min-h-0 shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void onSignIn()}
+                className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#111827] px-4 py-2.5 text-xs font-medium text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                <span>{authLoading ? 'Signing in...' : 'Sign in with Google to Unlock MCPs'}</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Connected MCP Hub Apps Quick-Dock */}
+        {mcpServers.length > 0 && (
+          <section className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Connected MCP Hub Apps
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                Click any app icon to filter catalog
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+              {mcpServers.map((srv) => {
+                const isSelected = search.toLowerCase() === srv.name.toLowerCase();
+                return (
+                  <button
+                    key={srv.id}
+                    type="button"
+                    onClick={() => {
+                      setServerFilter('all');
+                      setSearch(isSelected ? '' : srv.name);
+                      document.getElementById('mcp-servers-catalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }}
+                    className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'border-[#7C68EE] bg-[#F5F3FF] dark:border-[#7C68EE] dark:bg-[#7C68EE]/15'
+                        : srv.connected
+                          ? 'border-slate-200/90 bg-slate-50/70 hover:bg-slate-100/80 dark:border-slate-800 dark:bg-slate-900/50 dark:hover:bg-slate-800/70'
+                          : 'border-slate-200/60 bg-slate-50/30 opacity-60 hover:opacity-100 dark:border-slate-800/60 dark:bg-slate-900/20'
+                    }`}
+                    title={`${srv.name} (${srv.connected ? 'Connected' : 'Paused'})`}
+                  >
+                    <McpAppIcon id={srv.id} size="sm" />
+                    <div className="min-w-0">
+                      <div className="truncate text-[11.5px] font-medium text-slate-800 dark:text-slate-100">
+                        {srv.name.replace(/\s+MCP$/i, '')}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-slate-400 tabular-nums">
+                        {srv.tools.length} {srv.tools.length === 1 ? 'tool' : 'tools'}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Backend MCP Endpoint + Personal Auth Tokens (Gemini / GPT / Claude) */}
         <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-5 dark:border-slate-800 dark:bg-[#111827]">
@@ -656,17 +906,20 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         key={tok.id}
                         className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs dark:border-slate-800"
                       >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
-                            <span className="truncate">{tok.label}</span>
-                            <span className="font-mono text-[10px] uppercase text-slate-400">
-                              {tok.clientTarget}
-                            </span>
-                            {tok.revoked && (
-                              <span className="font-mono text-[10px] text-rose-500">revoked</span>
-                            )}
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <McpAppIcon id={tok.clientTarget} size="xs" />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
+                              <span className="truncate">{tok.label}</span>
+                              <span className="font-mono text-[10px] uppercase text-slate-400">
+                                {tok.clientTarget}
+                              </span>
+                              {tok.revoked && (
+                                <span className="font-mono text-[10px] text-rose-500">revoked</span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400">{tok.prefix}</div>
                           </div>
-                          <div className="font-mono text-[11px] text-slate-400">{tok.prefix}</div>
                         </div>
                         {!tok.revoked && (
                           <button
@@ -692,13 +945,14 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                         key={t}
                         type="button"
                         onClick={() => setSnippetTab(t)}
-                        className={`rounded-md px-2.5 py-1 font-medium uppercase cursor-pointer ${
+                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium uppercase cursor-pointer ${
                           snippetTab === t
                             ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-800 dark:text-white'
                             : 'text-slate-500'
                         }`}
                       >
-                        {t}
+                        <McpAppIcon id={t} size="xs" className="!h-4 !w-4 !rounded" />
+                        <span>{t}</span>
                       </button>
                     ))}
                   </div>
@@ -831,11 +1085,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/50"
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      {provider === 'github' ? (
-                        <GitBranch className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                      ) : (
-                        <Cloud className="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
-                      )}
+                      <McpAppIcon id={provider} size="sm" />
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                           <span>{label}</span>
@@ -1006,6 +1256,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                   <div key={provider} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3 dark:border-slate-800 dark:bg-slate-900/50">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2">
+                        <McpAppIcon id={provider === 'openai' ? 'gpt' : provider} size="sm" />
                         <span className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">{label}</span>
                         {isActive && (
                           <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[9.5px] text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300">
@@ -1087,17 +1338,35 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {accountApps.map((app) => (
+              {accountApps.map((app) => {
+                const creatorAct = mcpActivities.find(
+                  (a) =>
+                    a.appId === app.id &&
+                    (a.toolName === 'create_project' || a.toolName === 'create_app'),
+                );
+                const creatorName =
+                  creatorAct?.clientName && creatorAct.clientName !== 'Unknown Client'
+                    ? creatorAct.clientName
+                    : app.source === 'mcp'
+                      ? 'MCP Agent'
+                      : 'Cortex Workspace';
+                const creatorIconId = inferAiClientIconId(
+                  creatorAct?.clientName || (app.source === 'mcp' ? 'universal' : 'gemini'),
+                );
+                return (
                 <div
                   key={app.id}
                   className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {app.name}
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <McpAppIcon id={app.source === 'mcp' ? 'cortex-backend' : 'filesystem'} size="sm" />
+                        <div className="min-w-0 truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {app.name}
+                        </div>
                       </div>
-                      <span className="font-mono text-[10px] uppercase text-slate-400">
+                      <span className="shrink-0 font-mono text-[10px] uppercase text-slate-400">
                         {app.source}
                       </span>
                     </div>
@@ -1106,6 +1375,15 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                     </p>
                     <div className="mt-2 font-mono text-[11px] text-slate-400 tabular-nums">
                       {Object.keys(app.files).length} files · entry: {app.entryFile}
+                    </div>
+                    <div className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <McpAppIcon id={creatorIconId} size="xs" className="h-5 w-5 rounded" />
+                      <span>
+                        Created by{' '}
+                        <strong className="font-medium text-slate-700 dark:text-slate-200">
+                          {creatorName}
+                        </strong>
+                      </span>
                     </div>
                     {deployResult?.appId === app.id && (
                       <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50/70 px-2.5 py-1.5 text-[11px] text-sky-800 dark:border-sky-900/50 dark:bg-sky-950/30 dark:text-sky-200">
@@ -1213,7 +1491,8 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -1232,18 +1511,21 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
             <div className="divide-y divide-slate-200 rounded-2xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-[#111827]">
               {mcpActivities.slice(0, 12).map((act) => (
                 <div key={act.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs">
-                  <div className="min-w-0">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">
-                      {act.summary}
-                    </span>
-                    {act.detail && (
-                      <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {act.detail}
-                      </div>
-                    )}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <McpAppIcon id={inferAiClientIconId(act.clientName)} size="xs" />
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {act.summary}
+                      </span>
+                      {act.detail && (
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {act.detail}
+                        </div>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400 shrink-0">
-                    <span>{act.clientName}</span>
+                    <span className="font-medium text-slate-600 dark:text-slate-300">{act.clientName}</span>
                     <span>·</span>
                     <span>{act.toolName}</span>
                   </div>
@@ -1253,23 +1535,71 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
           </section>
         )}
 
-        {/* 16 MCP Servers Grid */}
-        <section className="space-y-3">
+        {/* Integrated + Custom MCP Servers Grid */}
+        <section id="mcp-servers-catalog" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
               Integrated MCP Servers ({mcpServers.length})
             </h2>
-            <div className="relative w-full sm:w-auto">
-              <Search className="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search servers or tools..."
-                className="w-full sm:w-56 rounded-lg border border-slate-200 bg-white py-2 sm:py-1.5 pl-8 pr-3 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-              />
+            <div className="flex w-full sm:w-auto flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  resetCustomMcpForm();
+                  setShowAddCustomModal(true);
+                }}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6D5DF6]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Add Custom MCP</span>
+              </button>
+              <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+                {(
+                  [
+                    { id: 'all', label: `All (${mcpServers.length})` },
+                    { id: 'connected', label: `Active (${connectedCount})` },
+                    { id: 'paused', label: `Paused (${mcpServers.length - connectedCount})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setServerFilter(tab.id)}
+                    className={`rounded-md px-2.5 py-1 font-medium tabular-nums whitespace-nowrap cursor-pointer ${
+                      serverFilter === tab.id
+                        ? 'bg-[#111827] text-white dark:bg-[#7C68EE]'
+                        : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <div className="relative flex-1 sm:flex-initial">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 sm:top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search servers or tools..."
+                  className="w-full sm:w-52 rounded-lg border border-slate-200 bg-white py-2 sm:py-1.5 pl-8 pr-3 text-base sm:text-xs text-slate-900 focus:border-[#8B7BF7] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
             </div>
           </div>
+
+          {customMcpNotice && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-200">
+              <span>{customMcpNotice}</span>
+              <button
+                type="button"
+                onClick={() => setCustomMcpNotice(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer dark:hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {toolOutput && (
             <div className="rounded-xl border border-slate-200 bg-[#0A0E1A] p-4 text-xs text-slate-100 dark:border-slate-800">
@@ -1292,6 +1622,20 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {filteredServers.map((srv, idx) => {
               const locked = srv.requiresSignIn && !authUser;
+              const authLabel =
+                srv.customAuthMethod === 'pkce'
+                  ? srv.pkceAuthorized
+                    ? 'PKCE authorized'
+                    : 'OAuth PKCE'
+                  : srv.customAuthMethod === 'client_credentials'
+                    ? 'Client ID/Secret'
+                    : srv.customAuthMethod === 'bearer'
+                      ? 'Bearer token'
+                      : srv.customAuthMethod === 'api_key'
+                        ? 'API key'
+                        : srv.customAuthMethod === 'none'
+                          ? 'Public'
+                          : '';
               return (
                 <motion.div
                   key={srv.id}
@@ -1306,11 +1650,12 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <Server
-                          className={`h-4 w-4 shrink-0 ${
-                            srv.connected ? 'text-[#7C68EE]' : 'text-slate-400'
-                          }`}
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <McpAppIcon
+                          id={srv.logoId || srv.id}
+                          logoUrl={srv.logoUrl}
+                          size="sm"
+                          className={srv.connected ? '' : 'opacity-60'}
                         />
                         <span className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {srv.name}
@@ -1342,12 +1687,18 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                       )}
                     </div>
 
-                    <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400">
                       {srv.category} · {srv.packageName}
+                      {authLabel ? ` · ${authLabel}` : ''}
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                       {srv.description}
                     </p>
+                    {srv.lastError && (
+                      <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                        {srv.lastError}
+                      </div>
+                    )}
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {srv.tools.map((t) => (
                         <code
@@ -1361,7 +1712,7 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
                     {locked ? (
                       <button
                         type="button"
@@ -1373,33 +1724,408 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                       </button>
                     ) : (
                       <>
-                        <button
-                          type="button"
-                          onClick={() => void onToggleServer(srv.id, !srv.connected)}
-                          className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300"
-                        >
-                          {srv.connected ? 'Disconnect' : 'Connect'}
-                        </button>
-                        {srv.connected && srv.tools[0] && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={invokingServerId === srv.id}
-                            onClick={() => void handleQuickTest(srv)}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-[#6D5DF6] hover:underline disabled:opacity-50 cursor-pointer dark:text-[#A78BFA]"
+                            onClick={() => void onToggleServer(srv.id, !srv.connected)}
+                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                           >
-                            <Play className="h-3 w-3" />
-                            <span>{invokingServerId === srv.id ? 'Running...' : 'Test'}</span>
+                            {srv.connected ? 'Disconnect' : 'Connect'}
                           </button>
-                        )}
+                          {srv.isCustom && srv.customAuthMethod === 'pkce' && (
+                            <button
+                              type="button"
+                              disabled={customBusyId === srv.id}
+                              onClick={() => void handleStartCustomPkce(srv.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#7C68EE]/40 bg-[#F4F1FF] px-2 py-1 text-[11px] font-medium text-[#5B49E6] hover:bg-[#EAE3FF] whitespace-nowrap disabled:opacity-50 cursor-pointer dark:border-[#7C68EE]/40 dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]"
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              <span>{srv.pkceAuthorized ? 'Re-auth PKCE' : 'Authorize PKCE'}</span>
+                            </button>
+                          )}
+                          {srv.isCustom && (
+                            <button
+                              type="button"
+                              disabled={customBusyId === srv.id}
+                              onClick={() => void handleDiscoverCustomMcp(srv.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              title="Discover live tools via MCP JSON-RPC"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              <span>Discover</span>
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {srv.connected && srv.tools[0] && (
+                            <button
+                              type="button"
+                              disabled={invokingServerId === srv.id}
+                              onClick={() => void handleQuickTest(srv)}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-[#6D5DF6] hover:underline whitespace-nowrap disabled:opacity-50 cursor-pointer dark:text-[#A78BFA]"
+                            >
+                              <Play className="h-3 w-3" />
+                              <span>{invokingServerId === srv.id ? 'Running...' : 'Test'}</span>
+                            </button>
+                          )}
+                          {srv.isCustom && (
+                            <button
+                              type="button"
+                              disabled={customBusyId === srv.id}
+                              onClick={() => void handleDeleteCustomMcp(srv.id)}
+                              className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer dark:hover:bg-rose-950/30"
+                              title="Remove custom MCP server"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </>
                     )}
                   </div>
                 </motion.div>
               );
             })}
+
+            <button
+              type="button"
+              onClick={() => {
+                resetCustomMcpForm();
+                setShowAddCustomModal(true);
+              }}
+              className="flex min-h-[168px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-slate-50/50 p-5 text-center transition-colors hover:border-[#7C68EE] hover:bg-[#F7F5FF] cursor-pointer dark:border-slate-700 dark:bg-slate-900/30 dark:hover:border-[#8B7BF7] dark:hover:bg-[#7C68EE]/10"
+            >
+              <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-[#6D5DF6] dark:border-slate-700 dark:bg-slate-900 dark:text-[#A78BFA]">
+                <Plus className="h-4 w-4" />
+              </span>
+              <span className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Add Your Custom MCP
+              </span>
+              <span className="max-w-[230px] text-xs text-slate-500 dark:text-slate-400">
+                Connect any remote MCP server with PKCE, Client ID, Bearer token, API key, and custom logo.
+              </span>
+            </button>
           </div>
         </section>
       </div>
+      {showAddCustomModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
+          <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-[#111827]">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <McpAppIcon
+                  id={customForm.logoId || 'custom-bolt'}
+                  logoUrl={customForm.logoUrl || undefined}
+                  size="sm"
+                />
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Add Your Custom MCP Server
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Connect remote Streamable HTTP MCP endpoints with PKCE, Client ID, Bearer, API Key, or Public auth.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddCustomModal(false)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveCustomMcp(e)} className="flex-1 space-y-4 overflow-y-auto p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+                <div className="text-xs text-slate-600 dark:text-slate-300">
+                  Quick starter: fill Cloudflare Workers / R2 backup MCP template
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCustomForm((f) => ({
+                      ...f,
+                      name: f.name || 'Cloudflare Backup MCP',
+                      category: 'Cloudflare Workers',
+                      logoId: 'cloudflare',
+                      authMethod: 'bearer',
+                      endpointUrl: f.endpointUrl || 'https://your-worker.workers.dev/mcp',
+                      description:
+                        f.description ||
+                        'Personal Cloudflare Worker MCP endpoint for generous free data backups and AI tasks.',
+                    }))
+                  }
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-orange-300 bg-white px-2.5 py-1 text-[11px] font-medium text-orange-700 hover:bg-orange-50 whitespace-nowrap cursor-pointer dark:border-orange-800 dark:bg-slate-900 dark:text-orange-300 dark:hover:bg-orange-950/30"
+                >
+                  <McpAppIcon id="cloudflare" size="xs" className="h-4 w-4 rounded" />
+                  <span>Load Cloudflare Starter</span>
+                </button>
+              </div>
+
+              {customMcpError && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
+                  {customMcpError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block space-y-1 text-xs">
+                  <span className="font-medium text-slate-700 dark:text-slate-200">Server Name *</span>
+                  <input
+                    type="text"
+                    required
+                    value={customForm.name}
+                    onChange={(e) => setCustomForm((f) => ({ ...f, name: e.target.value }))}
+                    placeholder="e.g. Supabase MCP or My Worker MCP"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+                <label className="block space-y-1 text-xs">
+                  <span className="font-medium text-slate-700 dark:text-slate-200">Category</span>
+                  <input
+                    type="text"
+                    value={customForm.category || ''}
+                    onChange={(e) => setCustomForm((f) => ({ ...f, category: e.target.value }))}
+                    placeholder="Custom MCP"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-700 dark:text-slate-200">MCP Endpoint URL (HTTPS) *</span>
+                <input
+                  type="url"
+                  required
+                  value={customForm.endpointUrl}
+                  onChange={(e) => setCustomForm((f) => ({ ...f, endpointUrl: e.target.value }))}
+                  placeholder="https://example.com/api/mcp"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              <label className="block space-y-1 text-xs">
+                <span className="font-medium text-slate-700 dark:text-slate-200">Description</span>
+                <input
+                  type="text"
+                  value={customForm.description || ''}
+                  onChange={(e) => setCustomForm((f) => ({ ...f, description: e.target.value }))}
+                  placeholder="What tools or data does this custom MCP expose?"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </label>
+
+              {/* Logo Selection + Optional URL */}
+              <div className="space-y-2">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Server Logo
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CUSTOM_MCP_LOGO_OPTIONS.map((opt) => {
+                    const active = customForm.logoId === opt.id && !customForm.logoUrl;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setCustomForm((f) => ({ ...f, logoId: opt.id, logoUrl: '' }))}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                          active
+                            ? 'border-[#7C68EE] bg-[#F4F1FF] text-[#5B49E6] dark:bg-[#7C68EE]/20 dark:text-[#C4B5FD]'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        <McpAppIcon id={opt.id} size="xs" className="h-5 w-5 rounded" />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <input
+                  type="url"
+                  value={customForm.logoUrl || ''}
+                  onChange={(e) => setCustomForm((f) => ({ ...f, logoUrl: e.target.value }))}
+                  placeholder="Optional custom logo image URL (https://.../logo.png)"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {/* Preferred Authentication Method */}
+              <div className="space-y-2.5 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-200">
+                  Preferred Authentication Method
+                </span>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+                  {(
+                    [
+                      { id: 'pkce', label: 'OAuth PKCE' },
+                      { id: 'client_credentials', label: 'Client ID' },
+                      { id: 'bearer', label: 'Bearer Token' },
+                      { id: 'api_key', label: 'API Key' },
+                      { id: 'none', label: 'No Auth' },
+                    ] as Array<{ id: CustomMcpAuthMethod; label: string }>
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setCustomForm((f) => ({ ...f, authMethod: m.id }))}
+                      className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                        customForm.authMethod === m.id
+                          ? 'border-[#7C68EE] bg-[#111827] text-white dark:bg-[#7C68EE]'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {(customForm.authMethod === 'pkce' || customForm.authMethod === 'client_credentials') && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-slate-600 dark:text-slate-300">Client ID *</span>
+                        <input
+                          type="text"
+                          value={customForm.clientId || ''}
+                          onChange={(e) => setCustomForm((f) => ({ ...f, clientId: e.target.value }))}
+                          placeholder="oauth_client_id"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-slate-600 dark:text-slate-300">
+                          Client Secret {customForm.authMethod === 'pkce' ? '(optional for PKCE)' : '*'}
+                        </span>
+                        <input
+                          type="password"
+                          value={customForm.clientSecret || ''}
+                          onChange={(e) => setCustomForm((f) => ({ ...f, clientSecret: e.target.value }))}
+                          placeholder="••••••••"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {customForm.authMethod === 'pkce' && (
+                        <label className="block space-y-1 text-xs">
+                          <span className="text-slate-600 dark:text-slate-300">Authorization URL (auto if .well-known)</span>
+                          <input
+                            type="url"
+                            value={customForm.authorizationUrl || ''}
+                            onChange={(e) => setCustomForm((f) => ({ ...f, authorizationUrl: e.target.value }))}
+                            placeholder="https://.../authorize"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          />
+                        </label>
+                      )}
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-slate-600 dark:text-slate-300">Token URL (auto if .well-known)</span>
+                        <input
+                          type="url"
+                          value={customForm.tokenUrl || ''}
+                          onChange={(e) => setCustomForm((f) => ({ ...f, tokenUrl: e.target.value }))}
+                          placeholder="https://.../oauth/token"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-slate-600 dark:text-slate-300">Scopes</span>
+                        <input
+                          type="text"
+                          value={customForm.scopes || ''}
+                          onChange={(e) => setCustomForm((f) => ({ ...f, scopes: e.target.value }))}
+                          placeholder="mcp:tools read write"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                    </div>
+                    {customForm.authMethod === 'pkce' && typeof window !== 'undefined' && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-2.5 py-1.5 font-mono text-[10.5px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                        <span className="truncate">
+                          PKCE Callback URI: {window.location.origin}/api/mcp/custom/pkce/callback
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText('pkce-callback', `${window.location.origin}/api/mcp/custom/pkce/callback`)
+                          }
+                          className="shrink-0 font-sans text-[11px] font-medium text-[#6D5DF6] hover:underline cursor-pointer"
+                        >
+                          {copiedId === 'pkce-callback' ? 'Copied' : 'Copy URI'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {customForm.authMethod === 'bearer' && (
+                  <label className="block space-y-1 pt-1 text-xs">
+                    <span className="text-slate-600 dark:text-slate-300">Bearer Token *</span>
+                    <input
+                      type="password"
+                      value={customForm.bearerToken || ''}
+                      onChange={(e) => setCustomForm((f) => ({ ...f, bearerToken: e.target.value }))}
+                      placeholder="Enter access or MCP bearer token"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </label>
+                )}
+
+                {customForm.authMethod === 'api_key' && (
+                  <div className="grid grid-cols-1 gap-2.5 pt-1 sm:grid-cols-2">
+                    <label className="block space-y-1 text-xs">
+                      <span className="text-slate-600 dark:text-slate-300">Header Name</span>
+                      <input
+                        type="text"
+                        value={customForm.apiKeyHeader || 'X-API-Key'}
+                        onChange={(e) => setCustomForm((f) => ({ ...f, apiKeyHeader: e.target.value }))}
+                        placeholder="X-API-Key"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs">
+                      <span className="text-slate-600 dark:text-slate-300">API Key *</span>
+                      <input
+                        type="password"
+                        value={customForm.apiKeyValue || ''}
+                        onChange={(e) => setCustomForm((f) => ({ ...f, apiKeyValue: e.target.value }))}
+                        placeholder="••••••••"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-[#7C68EE] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {customForm.authMethod === 'none' && (
+                  <p className="pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Connects over HTTPS without extra Authorization headers.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3.5 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowAddCustomModal(false)}
+                  className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCustomMcp}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6D5DF6]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{savingCustomMcp ? 'Connecting...' : 'Save & Connect MCP'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {previewApp && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
           <div className="flex h-[90vh] w-full max-w-5xl flex-col rounded-3xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden">

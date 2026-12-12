@@ -727,3 +727,34 @@ export interface ToolPolicySpec {
   requiresApproval?: boolean;
   mutating?: boolean;
 }
+
+const lockGlobal = globalThis as unknown as { __cortexProjectLocks?: Map<string, Promise<unknown>> };
+if (!lockGlobal.__cortexProjectLocks) {
+  lockGlobal.__cortexProjectLocks = new Map();
+}
+const projectLocks = lockGlobal.__cortexProjectLocks;
+
+export async function withProjectLock<T>(
+  uid: string,
+  projectId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${uid}:${projectId || '_default'}`;
+  const prev = projectLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const queued = prev.then(() => gate, () => gate);
+  projectLocks.set(key, queued);
+
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (projectLocks.get(key) === queued) {
+      projectLocks.delete(key);
+    }
+  }
+}

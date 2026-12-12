@@ -61,11 +61,88 @@ export const db = firebaseConfig.firestoreDatabaseId
   ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
   : getFirestore(app);
 
+const QUOTA_SESSION_KEY = 'cortex_fs_quota_exhausted_day_v1';
+
+export const FIRESTORE_UPGRADE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId || '(default)')}/data?openUpgradeDialog=true`;
+
+function currentPacificDayKey(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+let quotaExhaustedFlag = (() => {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(QUOTA_SESSION_KEY) === currentPacificDayKey();
+  } catch {
+    return false;
+  }
+})();
+
+const quotaListeners = new Set<(exhausted: boolean) => void>();
+const syncedProfileUids = new Set<string>();
+const savedSessionSigCache = new Map<string, string>();
+
+export function isFirestoreQuotaError(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    code === 'resource-exhausted' ||
+    /resource-exhausted|quota limit exceeded|quota exceeded/i.test(msg)
+  );
+}
+
+export function isFirestoreQuotaExhausted(): boolean {
+  return quotaExhaustedFlag;
+}
+
+export function markFirestoreQuotaExhausted(): void {
+  if (!quotaExhaustedFlag) {
+    quotaExhaustedFlag = true;
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(QUOTA_SESSION_KEY, currentPacificDayKey());
+      }
+    } catch {
+      // Ignore storage failures
+    }
+    for (const cb of quotaListeners) {
+      cb(true);
+    }
+  }
+}
+
+export function clearFirestoreQuotaExhausted(): void {
+  quotaExhaustedFlag = false;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(QUOTA_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage failures
+  }
+  for (const cb of quotaListeners) {
+    cb(false);
+  }
+}
+
+export function subscribeFirestoreQuotaExhausted(cb: (exhausted: boolean) => void): () => void {
+  quotaListeners.add(cb);
+  return () => {
+    quotaListeners.delete(cb);
+  };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationTypeValue,
   path: string | null,
 ): never {
+  if (isFirestoreQuotaError(error)) {
+    markFirestoreQuotaExhausted();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
@@ -76,6 +153,7 @@ export function handleFirestoreError(
       emailVerified: auth.currentUser?.emailVerified,
     },
   };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -83,7 +161,9 @@ async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'users', '__probe__'));
   } catch (err) {
-    if (err instanceof Error && err.message.includes('the client is offline')) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaExhausted();
+    } else if (err instanceof Error && err.message.includes('the client is offline')) {
       console.error('Firestore connection failed: client appears offline.', err.message);
     }
   }
@@ -95,7 +175,13 @@ export async function googleSignIn(): Promise<User> {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(auth, provider);
-  await upsertUserProfile(cred.user);
+  try {
+    await upsertUserProfile(cred.user);
+  } catch (err) {
+    if (!isFirestoreQuotaError(err)) {
+      throw err;
+    }
+  }
   return cred.user;
 }
 
@@ -145,27 +231,39 @@ function stripUndefined<T>(val: T): T {
 }
 
 export async function upsertUserProfile(user: User): Promise<void> {
+  if (quotaExhaustedFlag || syncedProfileUids.has(user.uid)) return;
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
+  const nextEmail = user.email || 'unknown@example.com';
+  const nextDisplayName = user.displayName || user.email?.split('@')[0] || 'Cortex User';
+  const nextPhoto = user.photoURL || undefined;
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
         uid: user.uid,
-        email: user.email || 'unknown@example.com',
-        displayName: user.displayName || user.email?.split('@')[0] || 'Cortex User',
-        ...(user.photoURL ? { photoURL: user.photoURL } : {}),
+        email: nextEmail,
+        displayName: nextDisplayName,
+        ...(nextPhoto ? { photoURL: nextPhoto } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(ref, {
-        email: user.email || 'unknown@example.com',
-        displayName: user.displayName || user.email?.split('@')[0] || 'Cortex User',
-        ...(user.photoURL ? { photoURL: user.photoURL } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      const data = snap.data() as Record<string, unknown>;
+      const unchanged =
+        data.email === nextEmail &&
+        data.displayName === nextDisplayName &&
+        (data.photoURL ?? undefined) === nextPhoto;
+      if (!unchanged) {
+        await updateDoc(ref, {
+          email: nextEmail,
+          displayName: nextDisplayName,
+          ...(nextPhoto ? { photoURL: nextPhoto } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
+    syncedProfileUids.add(user.uid);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -186,6 +284,7 @@ function mapDocToAccountApp(id: string, data: Record<string, unknown>, fallbackU
 }
 
 export async function saveAccountAppToFirestore(uid: string, appRecord: AccountApp): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(appRecord.id);
   const path = `users/${uid}/apps/${cleanId}`;
   const ref = doc(db, 'users', uid, 'apps', cleanId);
@@ -193,25 +292,36 @@ export async function saveAccountAppToFirestore(uid: string, appRecord: AccountA
   for (const [k, v] of Object.entries(appRecord.files ?? {}).slice(0, 50)) {
     boundedFiles[k] = stripUndefined(v);
   }
+  const nextName = (appRecord.name || 'Untitled App').slice(0, 120);
+  const nextDescription = (appRecord.description || '').slice(0, 600);
+  const nextEntry = (appRecord.entryFile || 'index.html').slice(0, 128);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
         id: cleanId,
         ownerId: uid,
-        name: (appRecord.name || 'Untitled App').slice(0, 120),
-        description: (appRecord.description || '').slice(0, 600),
-        entryFile: (appRecord.entryFile || 'index.html').slice(0, 128),
+        name: nextName,
+        description: nextDescription,
+        entryFile: nextEntry,
         source: appRecord.source,
         files: boundedFiles,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
+      const existing = snap.data() as Record<string, unknown>;
+      const unchanged =
+        existing.name === nextName &&
+        existing.description === nextDescription &&
+        existing.entryFile === nextEntry &&
+        existing.source === appRecord.source &&
+        JSON.stringify(existing.files ?? {}) === JSON.stringify(boundedFiles);
+      if (unchanged) return;
       await updateDoc(ref, {
-        name: (appRecord.name || 'Untitled App').slice(0, 120),
-        description: (appRecord.description || '').slice(0, 600),
-        entryFile: (appRecord.entryFile || 'index.html').slice(0, 128),
+        name: nextName,
+        description: nextDescription,
+        entryFile: nextEntry,
         source: appRecord.source,
         files: boundedFiles,
         updatedAt: serverTimestamp(),
@@ -267,6 +377,7 @@ export function subscribeToAccountApps(
 }
 
 export async function deleteAccountAppFromFirestore(uid: string, appId: string): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(appId);
   const path = `users/${uid}/apps/${cleanId}`;
   try {
@@ -337,6 +448,7 @@ export async function listMcpActivitiesFromFirestore(uid: string): Promise<McpAc
 }
 
 export async function saveMcpTokenMetaToFirestore(uid: string, meta: McpTokenMeta): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(meta.id);
   const path = `users/${uid}/mcpTokens/${cleanId}`;
   try {
@@ -387,6 +499,7 @@ export async function listMcpTokenMetasFromFirestore(uid: string): Promise<McpTo
 }
 
 export async function revokeMcpTokenMetaInFirestore(uid: string, tokenId: string): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(tokenId);
   const path = `users/${uid}/mcpTokens/${cleanId}`;
   try {
@@ -400,9 +513,12 @@ export async function revokeMcpTokenMetaInFirestore(uid: string, tokenId: string
 }
 
 export async function saveCloudMemoryToFirestore(uid: string, entry: MemoryEntry): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(`mem_${entry.key}`);
   const path = `users/${uid}/memories/${cleanId}`;
   const ref = doc(db, 'users', uid, 'memories', cleanId);
+  const nextVal = entry.value.slice(0, 4000);
+  const nextPinned = entry.pinned !== false;
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -410,15 +526,17 @@ export async function saveCloudMemoryToFirestore(uid: string, entry: MemoryEntry
         id: cleanId,
         ownerId: uid,
         key: entry.key.slice(0, 128),
-        value: entry.value.slice(0, 4000),
-        pinned: entry.pinned !== false,
+        value: nextVal,
+        pinned: nextPinned,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
+      const data = snap.data() as Record<string, unknown>;
+      if (data.value === nextVal && Boolean(data.pinned) === nextPinned) return;
       await updateDoc(ref, {
-        value: entry.value.slice(0, 4000),
-        pinned: entry.pinned !== false,
+        value: nextVal,
+        pinned: nextPinned,
         updatedAt: serverTimestamp(),
       });
     }
@@ -456,6 +574,7 @@ export async function listCloudMemoriesFromFirestore(uid: string): Promise<Recor
 }
 
 export async function deleteCloudMemoryFromFirestore(uid: string, key: string): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(`mem_${key}`);
   const path = `users/${uid}/memories/${cleanId}`;
   try {
@@ -466,6 +585,7 @@ export async function deleteCloudMemoryFromFirestore(uid: string, key: string): 
 }
 
 export async function saveSessionToFirestore(uid: string, session: SessionState): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(session.id);
   const path = `users/${uid}/sessions/${cleanId}`;
   const ref = doc(db, 'users', uid, 'sessions', cleanId);
@@ -518,6 +638,23 @@ export async function saveSessionToFirestore(uid: string, session: SessionState)
       : 'auto';
   const model = (session.model || 'gemini-2.5-flash').slice(0, 80);
 
+  const payloadSig = JSON.stringify({
+    title,
+    presetId,
+    permissionPreset,
+    model,
+    mLen: boundedMessages.length,
+    mLast: boundedMessages.at(-1)?.id || '',
+    mLastLen: boundedMessages.at(-1)?.content?.length || 0,
+    tLen: boundedTrajectory.length,
+    fKeys: Object.keys(boundedFiles),
+    dTools: boundedDisabledTools,
+  });
+
+  if (savedSessionSigCache.get(`${uid}::${cleanId}`) === payloadSig) {
+    return;
+  }
+
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -548,6 +685,7 @@ export async function saveSessionToFirestore(uid: string, session: SessionState)
         updatedAt: serverTimestamp(),
       });
     }
+    savedSessionSigCache.set(`${uid}::${cleanId}`, payloadSig);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -604,9 +742,11 @@ export async function listSessionsFromFirestore(uid: string): Promise<SessionSta
 }
 
 export async function deleteSessionFromFirestore(uid: string, sessionId: string): Promise<void> {
+  if (quotaExhaustedFlag) return;
   const cleanId = sanitizeDocId(sessionId);
   const path = `users/${uid}/sessions/${cleanId}`;
   try {
+    savedSessionSigCache.delete(`${uid}::${cleanId}`);
     await deleteDoc(doc(db, 'users', uid, 'sessions', cleanId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);

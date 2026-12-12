@@ -6,9 +6,14 @@ import vm from 'node:vm';
 import * as esbuild from 'esbuild';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const ts: any = require('typescript');
+let ts: any = null;
+try {
+  ts = require('typescript');
+} catch {
+  ts = null;
+}
 import type { AccountApp, WorkspaceFile } from '../../../shared/types.ts';
-import { bundleWorkspacePreview } from '../../harness/preview-bundler.ts';
+import { bundleWorkspacePreview, verifyWorkspaceBundle } from '../../harness/preview-bundler.ts';
 import {
   coreState,
   incMetric,
@@ -259,7 +264,11 @@ export function discoverRuntimeCapabilities() {
     node_version: process.version,
     serverless_vercel: Boolean(process.env.VERCEL),
     in_process_bundler: { name: 'esbuild', available: true, version: esbuild.version },
-    in_process_typechecker: { name: 'typescript', available: true, version: ts.version },
+    in_process_typechecker: {
+      name: 'typescript',
+      available: true,
+      version: ts?.version ?? `esbuild-${esbuild.version}`,
+    },
     virtual_posix_sandbox: { available: true, timeout_ms: 3000 },
     binaries: {
       npm: npmProbe,
@@ -280,7 +289,13 @@ export function discoverRuntimeCapabilities() {
 export async function runProjectBuildCheck(app: AccountApp) {
   const startedAt = Date.now();
   const report = inspectProjectIntelligence(app);
-  const diagnostics: Array<{ file: string; status: 'ok' | 'error'; message?: string }> = [];
+  const diagnostics: Array<{
+    file: string;
+    line?: number;
+    code?: string;
+    status: 'ok' | 'error';
+    message?: string;
+  }> = [];
 
   for (const file of Object.values(app.files)) {
     if (!/\.(ts|tsx|js|jsx|mjs|css|json)$/i.test(file.path)) continue;
@@ -291,6 +306,7 @@ export async function runProjectBuildCheck(app: AccountApp) {
       } catch (err) {
         diagnostics.push({
           file: file.path,
+          code: 'INVALID_JSON',
           status: 'error',
           message: err instanceof Error ? err.message : 'Invalid JSON',
         });
@@ -310,8 +326,12 @@ export async function runProjectBuildCheck(app: AccountApp) {
       await esbuild.transform(file.content, { loader, format: 'esm', target: 'es2022' });
       diagnostics.push({ file: file.path, status: 'ok' });
     } catch (err) {
+      const failure = err as Partial<esbuild.TransformFailure>;
+      const firstLoc = failure.errors?.[0]?.location;
       diagnostics.push({
         file: file.path,
+        ...(firstLoc?.line ? { line: firstLoc.line } : {}),
+        code: 'SYNTAX_ERROR',
         status: 'error',
         message: err instanceof Error ? err.message : String(err),
       });
@@ -320,11 +340,24 @@ export async function runProjectBuildCheck(app: AccountApp) {
 
   let previewBundleBytes = 0;
   try {
-    const html = await bundleWorkspacePreview(app.files);
-    previewBundleBytes = Buffer.byteLength(html, 'utf8');
+    const bundleVerification = await verifyWorkspaceBundle(app.files);
+    for (const bErr of bundleVerification.errors) {
+      diagnostics.push({
+        file: bErr.file,
+        ...(bErr.line ? { line: bErr.line } : {}),
+        code: bErr.code,
+        status: 'error',
+        message: bErr.message,
+      });
+    }
+    if (bundleVerification.ok) {
+      const html = await bundleWorkspacePreview(app.files);
+      previewBundleBytes = Math.max(bundleVerification.previewBytes, Buffer.byteLength(html, 'utf8'));
+    }
   } catch (err) {
     diagnostics.push({
       file: app.entryFile || 'index.html',
+      code: 'BUILD_ERROR',
       status: 'error',
       message: err instanceof Error ? err.message : 'Bundle preview failed',
     });
@@ -339,7 +372,7 @@ export async function runProjectBuildCheck(app: AccountApp) {
     ok: errors.length === 0,
     framework: report.framework,
     duration_ms: durationMs,
-    checked_files: diagnostics.length,
+    checked_files: diagnostics.filter((d) => d.status === 'ok').length + new Set(errors.map((e) => e.file)).size,
     error_count: errors.length,
     errors,
     artifacts: errors.length === 0
@@ -354,75 +387,310 @@ export async function runProjectBuildCheck(app: AccountApp) {
   };
 }
 
-export function runTypecheckOnApp(app: AccountApp) {
-  const tsFiles = Object.values(app.files).filter((f) => /\.(ts|tsx)$/i.test(f.path));
-  if (tsFiles.length === 0) {
-    return { checked_files: 0, error_count: 0, errors: [] as Array<{ file: string; line: number; message: string }> };
-  }
-  const fileMap = new Map<string, string>();
-  for (const f of tsFiles) {
-    fileMap.set(`/${f.path}`, f.content);
-  }
+function stripTsCommentsPreservingLines(src: string): string {
+  // Replace block comments with spaces/newlines to preserve line numbers cleanly
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1');
+}
 
-  const compilerOptions: Record<string, any> = {
-    target: ts.ScriptTarget?.ES2022 ?? 99,
-    module: ts.ModuleKind?.ESNext ?? 99,
-    jsx: ts.JsxEmit?.ReactJSX ?? 4,
-    moduleResolution: ts.ModuleResolutionKind?.Bundler ?? 2,
-    strict: false,
-    noEmit: true,
-    skipLibCheck: true,
+function resolveTypecheckModulePath(
+  files: Record<string, WorkspaceFile>,
+  importerPath: string,
+  specifier: string,
+): { isLocal: boolean; target?: WorkspaceFile } {
+  const resolveDots = (raw: string) => {
+    const out: string[] = [];
+    for (const seg of raw.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') out.pop();
+      else out.push(seg);
+    }
+    return out.join('/');
   };
 
-  const errors: Array<{ file: string; line: number; message: string }> = [];
-  for (const f of tsFiles) {
-    const sf = ts.createSourceFile(f.path, f.content, ts.ScriptTarget.ES2022, true);
-    const syntaxDiags = (sf as unknown as { parseDiagnostics?: any[] }).parseDiagnostics ?? [];
-    for (const d of syntaxDiags) {
-      const pos = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start) : { line: 0 };
-      errors.push({
-        file: f.path,
-        line: pos.line + 1,
-        message: ts.flattenDiagnosticMessageText(d.messageText, '\n'),
-      });
+  let baseCandidate: string | null = null;
+  if (specifier.startsWith('.') || specifier.startsWith('/')) {
+    const dir = importerPath.includes('/') ? importerPath.slice(0, importerPath.lastIndexOf('/')) : '';
+    const joined = specifier.startsWith('/') ? specifier.replace(/^\/+/, '') : dir ? `${dir}/${specifier}` : specifier;
+    baseCandidate = resolveDots(joined);
+  } else if (specifier.startsWith('@/')) {
+    const rest = specifier.slice(2);
+    baseCandidate = files[`src/${rest}`] || Object.keys(files).some((k) => k.startsWith(`src/${rest}.`) || k.startsWith(`src/${rest}/`))
+      ? `src/${rest}`
+      : rest;
+  } else if (specifier.startsWith('~/')) {
+    const rest = specifier.slice(2);
+    baseCandidate = Object.keys(files).some((k) => k === `src/${rest}` || k.startsWith(`src/${rest}.`))
+      ? `src/${rest}`
+      : rest;
+  } else {
+    return { isLocal: false };
+  }
+
+  const candidates = [
+    baseCandidate,
+    `${baseCandidate}.ts`,
+    `${baseCandidate}.tsx`,
+    `${baseCandidate}.d.ts`,
+    `${baseCandidate}.js`,
+    `${baseCandidate}.jsx`,
+    `${baseCandidate}.mjs`,
+    `${baseCandidate}.json`,
+    `${baseCandidate}.css`,
+    `${baseCandidate}/index.ts`,
+    `${baseCandidate}/index.tsx`,
+    `${baseCandidate}/index.d.ts`,
+    `${baseCandidate}/index.js`,
+    `${baseCandidate}/index.jsx`,
+  ];
+  for (const c of candidates) {
+    if (files[c]) return { isLocal: true, target: files[c] };
+  }
+  if (specifier.startsWith('@/')) {
+    const rest = specifier.slice(2);
+    for (const c of [rest, `${rest}.ts`, `${rest}.tsx`, `${rest}.d.ts`, `${rest}.js`, `${rest}.jsx`, `${rest}/index.ts`, `${rest}/index.tsx`]) {
+      if (files[c]) return { isLocal: true, target: files[c] };
+    }
+  }
+  return { isLocal: true, target: undefined };
+}
+
+function collectModuleExports(
+  file: WorkspaceFile,
+  files: Record<string, WorkspaceFile>,
+  visited = new Set<string>(),
+): { exports: Set<string>; hasDefault: boolean; opaque: boolean } {
+  const exports = new Set<string>();
+  let hasDefault = false;
+  let opaque = false;
+  if (visited.has(file.path)) return { exports, hasDefault, opaque: true };
+  visited.add(file.path);
+
+  if (file.path.endsWith('.json') || file.path.endsWith('.css')) {
+    return { exports, hasDefault: true, opaque: true };
+  }
+
+  const clean = stripTsCommentsPreservingLines(file.content);
+
+  // Check CommonJS / opaque dynamic exports
+  if (/\bmodule\.exports\b|\bexports\./.test(clean)) {
+    opaque = true;
+  }
+
+  if (/\bexport\s+default\b/.test(clean) || /\bexport\s*\{[^}]*\bdefault\b/.test(clean)) {
+    hasDefault = true;
+  }
+
+  // Named declarations: export [async] function|const|let|var|class|type|interface|enum|abstract class Name
+  const declRe = /\bexport\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|const|let|var|class|type|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g;
+  for (const m of clean.matchAll(declRe)) {
+    exports.add(m[1]);
+  }
+
+  // Destructured exports: export const { a, b: c } = ... or export const [x, y] = ...
+  const objDestructRe = /\bexport\s+(?:const|let|var)\s*\{([^}]+)\}\s*=/g;
+  for (const m of clean.matchAll(objDestructRe)) {
+    for (const part of m[1].split(',')) {
+      const tok = part.trim().split(':').pop()?.trim().split('=')[0]?.trim();
+      if (tok && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tok)) exports.add(tok);
     }
   }
 
-  const host: Record<string, any> = {
-    getSourceFile: (fileName: string) => {
-      const clean = fileName.startsWith('/') ? fileName : `/${fileName}`;
-      const content = fileMap.get(clean);
-      if (content === undefined) return undefined;
-      return ts.createSourceFile(fileName, content, ts.ScriptTarget.ES2022, true);
-    },
-    getDefaultLibFileName: () => 'lib.d.ts',
-    writeFile: () => {},
-    getCurrentDirectory: () => '/',
-    getCanonicalFileName: (f: string) => f,
-    useCaseSensitiveFileNames: () => true,
-    getNewLine: () => '\n',
-    fileExists: (f: string) => fileMap.has(f.startsWith('/') ? f : `/${f}`),
-    readFile: (f: string) => fileMap.get(f.startsWith('/') ? f : `/${f}`),
+  // export { a, b as c, type D } [from '...']
+  const braceRe = /\bexport\s+(?:type\s+)?\{([^}]+)\}(?:\s*from\s*['"][^'"]+['"])?/g;
+  for (const m of clean.matchAll(braceRe)) {
+    for (const item of m[1].split(',')) {
+      const cleaned = item.replace(/^\s*type\s+/, '').trim();
+      if (!cleaned) continue;
+      const asParts = cleaned.split(/\s+as\s+/);
+      const exportedName = (asParts[1] ?? asParts[0]).trim();
+      if (exportedName === 'default') hasDefault = true;
+      else if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(exportedName)) exports.add(exportedName);
+    }
+  }
+
+  // export * [as ns] from '...'
+  const starRe = /\bexport\s+\*(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*))?\s+from\s*['"]([^'"]+)['"]/g;
+  for (const m of clean.matchAll(starRe)) {
+    if (m[1]) {
+      exports.add(m[1]);
+      continue;
+    }
+    const dep = resolveTypecheckModulePath(files, file.path, m[2]);
+    if (!dep.isLocal || !dep.target) {
+      opaque = true;
+    } else {
+      const sub = collectModuleExports(dep.target, files, visited);
+      if (sub.opaque) opaque = true;
+      for (const s of sub.exports) exports.add(s);
+    }
+  }
+
+  return { exports, hasDefault, opaque };
+}
+
+export function runTypecheckOnApp(app: AccountApp) {
+  const tsFiles = Object.values(app.files).filter((f) => /\.(ts|tsx)$/i.test(f.path));
+  if (tsFiles.length === 0) {
+    return {
+      checked_files: 0,
+      error_count: 0,
+      errors: [] as Array<{ file: string; line: number; message: string }>,
+    };
+  }
+
+  const errors: Array<{ file: string; line: number; message: string }> = [];
+  const seenErrors = new Set<string>();
+  const pushErr = (file: string, line: number, message: string) => {
+    const cleanFile = file.replace(/^\//, '');
+    const key = `${cleanFile}:${line}:${message}`;
+    if (!seenErrors.has(key)) {
+      seenErrors.add(key);
+      errors.push({ file: cleanFile, line: Math.max(1, line), message });
+    }
   };
 
-  const program = ts.createProgram(
-    tsFiles.map((f) => `/${f.path}`),
-    compilerOptions,
-    host,
-  );
-  for (const d of program.getSyntacticDiagnostics()) {
-    const pos = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : { line: 0 };
-    errors.push({
-      file: (d.file?.fileName || 'unknown').replace(/^\//, ''),
-      line: pos.line + 1,
-      message: ts.flattenDiagnosticMessageText(d.messageText, '\n'),
-    });
+  // Legacy TypeScript Compiler JS API (available in TS 5/6, omitted in TS 7 native-preview)
+  const scriptTargetEs2022 = ts?.ScriptTarget?.ES2022 ?? 99;
+  const hasLegacyTsCompiler =
+    ts?.ScriptTarget?.ES2022 !== undefined &&
+    typeof ts?.createSourceFile === 'function' &&
+    typeof ts?.createProgram === 'function' &&
+    typeof ts?.flattenDiagnosticMessageText === 'function';
+
+  if (hasLegacyTsCompiler) {
+    const fileMap = new Map<string, string>();
+    for (const f of tsFiles) {
+      fileMap.set(`/${f.path}`, f.content);
+    }
+
+    const compilerOptions: Record<string, any> = {
+      target: scriptTargetEs2022,
+      module: ts?.ModuleKind?.ESNext ?? 99,
+      jsx: ts?.JsxEmit?.ReactJSX ?? 4,
+      moduleResolution: ts?.ModuleResolutionKind?.Bundler ?? 100,
+      strict: false,
+      noEmit: true,
+      skipLibCheck: true,
+    };
+
+    for (const f of tsFiles) {
+      const sf = ts.createSourceFile(f.path, f.content, scriptTargetEs2022, true);
+      const syntaxDiags = (sf as unknown as { parseDiagnostics?: any[] }).parseDiagnostics ?? [];
+      for (const d of syntaxDiags) {
+        const pos = d.start !== undefined ? sf.getLineAndCharacterOfPosition(d.start) : { line: 0 };
+        pushErr(f.path, pos.line + 1, ts.flattenDiagnosticMessageText(d.messageText, '\n'));
+      }
+    }
+
+    const host: Record<string, any> = {
+      getSourceFile: (fileName: string) => {
+        const clean = fileName.startsWith('/') ? fileName : `/${fileName}`;
+        const content = fileMap.get(clean);
+        if (content === undefined) return undefined;
+        return ts.createSourceFile(fileName, content, scriptTargetEs2022, true);
+      },
+      getDefaultLibFileName: () => 'lib.d.ts',
+      writeFile: () => {},
+      getCurrentDirectory: () => '/',
+      getCanonicalFileName: (f: string) => f,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => '\n',
+      fileExists: (f: string) => fileMap.has(f.startsWith('/') ? f : `/${f}`),
+      readFile: (f: string) => fileMap.get(f.startsWith('/') ? f : `/${f}`),
+    };
+
+    const program = ts.createProgram(
+      tsFiles.map((f) => `/${f.path}`),
+      compilerOptions,
+      host,
+    );
+    for (const d of program.getSyntacticDiagnostics()) {
+      const pos = d.file && d.start !== undefined ? d.file.getLineAndCharacterOfPosition(d.start) : { line: 0 };
+      pushErr(
+        d.file?.fileName || 'unknown',
+        pos.line + 1,
+        ts.flattenDiagnosticMessageText(d.messageText, '\n'),
+      );
+    }
+  } else {
+    // Fast in-process TypeScript/TSX syntax verification via esbuild when TS JS API is absent (e.g. TypeScript 7.0+)
+    for (const f of tsFiles) {
+      try {
+        esbuild.transformSync(f.content, {
+          loader: f.path.toLowerCase().endsWith('.tsx') ? 'tsx' : 'ts',
+          format: 'esm',
+          target: 'es2022',
+        });
+      } catch (err) {
+        const failure = err as Partial<esbuild.TransformFailure>;
+        if (Array.isArray(failure.errors) && failure.errors.length > 0) {
+          for (const e of failure.errors) {
+            pushErr(f.path, e.location?.line ?? 1, e.text || 'TypeScript syntax error');
+          }
+        } else {
+          pushErr(f.path, 1, err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+  }
+
+  // Cross-file local module resolution & named/default export validation (TS2305 / TS2307 equivalent)
+  const importRe = /^\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;?/gm;
+  for (const f of tsFiles) {
+    const clean = stripTsCommentsPreservingLines(f.content);
+    importRe.lastIndex = 0;
+    for (const m of clean.matchAll(importRe)) {
+      const clause = (m[1] || '').trim();
+      const specifier = (m[2] || '').trim();
+      if (!specifier || !clause) continue;
+      const lineNum = clean.slice(0, m.index ?? 0).split('\n').length;
+
+      const resolved = resolveTypecheckModulePath(app.files, f.path, specifier);
+      if (!resolved.isLocal) continue;
+      if (!resolved.target) {
+        pushErr(f.path, lineNum, `Cannot find module '${specifier}' or its corresponding type declarations.`);
+        continue;
+      }
+
+      const targetInfo = collectModuleExports(resolved.target, app.files);
+      if (targetInfo.opaque) continue;
+
+      // Parse named imports `{ a, b as c, type Foo }`
+      const braceMatch = clause.match(/\{([\s\S]*)\}/);
+      if (braceMatch) {
+        for (const item of braceMatch[1].split(',')) {
+          const cleaned = item.replace(/^\s*type\s+/, '').trim();
+          if (!cleaned) continue;
+          const importedSym = cleaned.split(/\s+as\s+/)[0].trim();
+          if (!importedSym) continue;
+          if (importedSym === 'default') {
+            if (!targetInfo.hasDefault) {
+              pushErr(f.path, lineNum, `Module '"${specifier}"' has no default export.`);
+            }
+          } else if (!targetInfo.exports.has(importedSym)) {
+            pushErr(f.path, lineNum, `Module '"${specifier}"' has no exported member '${importedSym}'.`);
+          }
+        }
+      }
+
+      // Check default import when written before `{` or alone (ignoring `* as ns`)
+      const beforeBrace = braceMatch ? clause.slice(0, braceMatch.index).replace(/,\s*$/, '').trim() : clause;
+      if (beforeBrace && !beforeBrace.startsWith('*') && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(beforeBrace)) {
+        if (!targetInfo.hasDefault) {
+          pushErr(f.path, lineNum, `Module '"${specifier}"' has no default export.`);
+        }
+      }
+    }
   }
 
   return {
+    engine: hasLegacyTsCompiler ? 'typescript-compiler-api' : 'esbuild-ts-analyzer',
+    ts_version: ts?.version ?? null,
     checked_files: tsFiles.length,
     error_count: errors.length,
-    errors: errors.slice(0, 40),
+    errors: errors.slice(0, 60),
   };
 }
 
