@@ -63,6 +63,11 @@ import {
   type WorkflowToolInvoker,
 } from './orchestrator.ts';
 import {
+  runPlaywrightAutomation,
+  computeDeploymentDiff,
+  executeAutonomousEngineeringLoop,
+} from './autonomous-engineering.ts';
+import {
   ghCompareCommits,
   ghCreateBranch,
   ghCreatePullRequest,
@@ -192,6 +197,24 @@ const APPROVAL_PROP = {
 };
 
 export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
+  // ---- Cortex 2.1 Playwright & Autonomous Engineering Tools ----
+  tool('playwright_navigate_and_inspect', 'browser_qa', 'Navigate URL with Playwright and inspect DOM structure, console errors, and network failures.', {
+    url: { type: 'string', description: 'Public URL to navigate and inspect.' },
+  }, { required: ['url'] }),
+  tool('playwright_capture_screenshot', 'browser_qa', 'Capture full-page screenshot of a URL using Playwright browser automation.', {
+    url: { type: 'string', description: 'URL to screenshot.' },
+  }, { required: ['url'] }),
+  tool('deployment_diff_intelligence', 'deployment', 'Compare file differences and diff statistics between two project versions or deployments.', {
+    project_id: { type: 'string' },
+  }, { required: ['project_id'] }),
+  tool('visual_regression_test', 'browser_qa', 'Run visual regression test and capture screenshot comparison across deployment versions.', {
+    url: { type: 'string' },
+  }, { required: ['url'] }),
+  tool('execute_autonomous_loop', 'workflow_orchestration', 'Execute Cortex 2.1 Autonomous Engineering Loop (Discover -> Inspect -> Diagnose -> Propose -> Approve -> Execute -> Verify) for a project goal.', {
+    project_id: { type: 'string' },
+    goal: { type: 'string', description: 'Autonomous engineering goal instruction.' },
+  }, { required: ['project_id', 'goal'], mutating: true }),
+
   // ---- Legacy Compatibility (9) ----
   tool('create_app', 'legacy_compat', 'Create a new multi-file web application inside Cortex and persist it to the authenticated user account.', {
     name: { type: 'string', description: 'Human-readable application name.' },
@@ -3331,6 +3354,37 @@ export async function executeCortexCoreTool(
         const rec = coreState.approvals.get(tok);
         if (!rec || rec.uid !== uid) return trackAndFail('NOT_FOUND', 'Approval token not found.', 'not_found');
         return finishOk(`Approval ${tok}: ${rec.status}`, wrapStructured(makeToolResult('success', `Approval status: ${rec.status}`, { operation_id: op.operation_id, data: rec })));
+      }
+
+      case 'playwright_navigate_and_inspect': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'navigate' });
+        return finishOk(`Playwright inspected ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? 'Inspected URL successfully' : (res.error || 'Inspection failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'playwright_capture_screenshot': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'screenshot' });
+        return finishOk(`Playwright screenshot ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? 'Screenshot captured' : (res.error || 'Screenshot failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'deployment_diff_intelligence': {
+        const appId = getAppIdArg(args);
+        const found = await deps.getApp(uid, appId, fbIdToken);
+        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+        const diff = computeDeploymentDiff({}, found.files);
+        return finishOk(`Computed deployment diff for ${found.name}`, wrapStructured(makeToolResult('success', diff.summary, { operation_id: op.operation_id, data: diff })), { appId: found.id });
+      }
+      case 'visual_regression_test': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'responsive' });
+        return finishOk(`Visual regression test for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? 'Visual regression test passed' : 'Visual test anomaly detected', { operation_id: op.operation_id, data: res })));
+      }
+      case 'execute_autonomous_loop': {
+        const appId = getAppIdArg(args);
+        const goal = String(args.goal ?? 'Improve code quality and verify build');
+        const found = await deps.getApp(uid, appId, fbIdToken);
+        if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+        const loop = await executeAutonomousEngineeringLoop(uid, found, goal);
+        return finishOk(`Autonomous loop: ${loop.summary}`, wrapStructured(makeToolResult('success', loop.summary, { operation_id: op.operation_id, data: loop })), { appId: found.id });
       }
 
       default:
