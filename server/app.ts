@@ -886,6 +886,19 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/admin/storage/generate-token', async (req: Request, res: Response) => {
+    const admin = await resolveAdminUser(req, res);
+    if (!admin) return;
+    try {
+      const token = `cortex_dev_${randomUUID().replace(/-/g, '')}${Math.random().toString(36).slice(2, 10)}`;
+      updateAdminStorageConfig({ remoteBridgeToken: token });
+      void syncAdminStorageToCloud(admin.uid, extractBearerToken(req));
+      res.json({ ok: true, token });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to generate token.' });
+    }
+  });
+
   app.post('/api/admin/storage/push-user', async (req: Request, res: Response) => {
     const admin = await resolveAdminUser(req, res);
     if (!admin) return;
