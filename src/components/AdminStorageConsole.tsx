@@ -1235,6 +1235,37 @@ export const AdminStorageConsole: React.FC<AdminStorageConsoleProps> = ({
               </label>
             </div>
 
+            <div className="flex justify-between items-center pt-1 border-t border-slate-100 dark:border-slate-800 mt-3 pt-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Remote Bridge Token Slug</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {config.remoteBridgeHasToken ? 'Token configured for Vercel' : 'No token generated yet'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!authUser || !isAuthorized) return;
+                  const token = await authUser.getIdToken();
+                  const res = await fetch('/api/admin/storage/generate-token', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                  const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+                  if (data.token) {
+                    setConfig((c) => ({ ...c, remoteBridgeHasToken: true }));
+                    await navigator.clipboard.writeText(data.token).catch(() => {});
+                    setNotice(`Generated & copied bridge token! Set CORTEX_DEVICE_BRIDGE_TOKEN=${data.token} on Vercel.`);
+                  } else {
+                    setErrorText(data.error || 'Failed to generate token');
+                  }
+                }}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                Generate Bridge Token
+              </button>
+            </div>
+
             <div className="flex justify-end pt-1">
               <button
                 type="submit"
