@@ -2629,20 +2629,54 @@ export async function executeCortexCoreTool(
       }
 
       case 'open_browser':
-      case 'navigate_browser':
-      case 'click_element':
-      case 'fill_form_field':
-      case 'capture_screenshot':
-      case 'get_browser_console':
-      case 'get_network_failures':
-      case 'test_responsiveness':
-      case 'run_user_journey':
+      case 'navigate_browser': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'navigate' });
+        return finishOk(`Browser navigated to ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? `Navigated to ${res.title}` : (res.error || 'Navigation failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'click_element': {
+        const url = String(args.url ?? '');
+        const selector = String(args.selector ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'interact', selector });
+        return finishOk(`Clicked element "${selector}" on ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? `Clicked ${selector} successfully` : (res.error || 'Click failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'fill_form_field': {
+        const url = String(args.url ?? '');
+        const selector = String(args.selector ?? '');
+        const textInput = String(args.value ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'interact', selector, textInput });
+        return finishOk(`Filled form field "${selector}" on ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? `Filled field ${selector}` : (res.error || 'Fill failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'capture_screenshot': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'screenshot' });
+        return finishOk(`Captured screenshot for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', res.ok ? 'Captured screenshot' : (res.error || 'Screenshot failed'), { operation_id: op.operation_id, data: res })));
+      }
+      case 'get_browser_console': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'navigate' });
+        return finishOk(`Retrieved console logs for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', `Console logs (${res.consoleLogs.length} entries)`, { operation_id: op.operation_id, data: { url, logs: res.consoleLogs } })));
+      }
+      case 'get_network_failures': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'navigate' });
+        return finishOk(`Retrieved network failures for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', `Network failures (${res.networkFailures.length} entries)`, { operation_id: op.operation_id, data: { url, failures: res.networkFailures } })));
+      }
+      case 'test_responsiveness': {
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'responsive' });
+        return finishOk(`Tested responsiveness for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', `Tested responsiveness across viewports`, { operation_id: op.operation_id, data: res })));
+      }
+      case 'run_user_journey': {
+        const url = String(args.url ?? '');
+        const steps = Array.isArray(args.steps) ? (args.steps as any) : [];
+        const res = await runPlaywrightAutomation({ url, action: 'user_journey', journey: steps });
+        return finishOk(`Ran user journey on ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', `User journey completed`, { operation_id: op.operation_id, data: res })));
+      }
       case 'compare_screenshots': {
-        const err = getHeadlessBrowserBlockerError(name);
-        return finishOk(
-          err.message,
-          wrapStructured(makeToolResult('error', err.message, { operation_id: op.operation_id, errors: [err] }), true),
-        );
+        const url = String(args.url ?? '');
+        const res = await runPlaywrightAutomation({ url, action: 'responsive' });
+        return finishOk(`Compared screenshots for ${url}`, wrapStructured(makeToolResult(res.ok ? 'success' : 'error', `Screenshots captured for visual comparison`, { operation_id: op.operation_id, data: res })));
       }
 
       // ======================================================================

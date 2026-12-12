@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import vm from 'node:vm';
@@ -178,17 +180,78 @@ function probeBinary(bin: string): { available: boolean; version: string | null 
   }
 }
 
-export function discoverRuntimeCapabilities() {
-  let hasPlaywright = false;
-  try {
-    // Check if playwright is resolvable in dependencies
-    const pkgPath = `${process.cwd()}/package.json`;
-    const raw = execSync(`node -e "console.log(require('fs').existsSync('${pkgPath}'))"`, { timeout: 800 });
-    void raw;
-    hasPlaywright = false;
-  } catch {
-    hasPlaywright = false;
+export function resolvePlaywrightChromium(): {
+  available: boolean;
+  executablePath: string | null;
+  wsEndpoint: string | null;
+  mode: 'local_binary' | 'remote_ws' | 'none';
+} {
+  const ws = process.env.PLAYWRIGHT_WS_ENDPOINT || process.env.BROWSERLESS_WS_ENDPOINT || null;
+  if (ws && ws.startsWith('ws')) {
+    return { available: true, executablePath: null, wsEndpoint: ws, mode: 'remote_ws' };
   }
+
+  const envPath =
+    process.env.CHROMIUM_PATH ||
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
+    process.env.CHROME_BIN ||
+    null;
+  if (envPath && fs.existsSync(envPath)) {
+    return { available: true, executablePath: envPath, wsEndpoint: null, mode: 'local_binary' };
+  }
+
+  const directCandidates = [
+    '/ms-playwright/chromium-1259/chrome-linux64/chrome',
+    '/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+  ];
+
+  for (const c of directCandidates) {
+    if (fs.existsSync(c)) {
+      return { available: true, executablePath: c, wsEndpoint: null, mode: 'local_binary' };
+    }
+  }
+
+  // Dynamic search in /ms-playwright
+  try {
+    if (fs.existsSync('/ms-playwright')) {
+      const dirs = fs.readdirSync('/ms-playwright');
+      for (const d of dirs) {
+        const p1 = path.join('/ms-playwright', d, 'chrome-linux64', 'chrome');
+        if (fs.existsSync(p1)) return { available: true, executablePath: p1, wsEndpoint: null, mode: 'local_binary' };
+        const p2 = path.join('/ms-playwright', d, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+        if (fs.existsSync(p2)) return { available: true, executablePath: p2, wsEndpoint: null, mode: 'local_binary' };
+      }
+    }
+  } catch {
+    // Ignore FS errors
+  }
+
+  // Dynamic search in ~/.cache/ms-playwright
+  try {
+    const homeCache = path.join(process.env.HOME || '/root', '.cache', 'ms-playwright');
+    if (fs.existsSync(homeCache)) {
+      const dirs = fs.readdirSync(homeCache);
+      for (const d of dirs) {
+        const p1 = path.join(homeCache, d, 'chrome-linux64', 'chrome');
+        if (fs.existsSync(p1)) return { available: true, executablePath: p1, wsEndpoint: null, mode: 'local_binary' };
+        const p2 = path.join(homeCache, d, 'chrome-headless-shell-linux64', 'chrome-headless-shell');
+        if (fs.existsSync(p2)) return { available: true, executablePath: p2, wsEndpoint: null, mode: 'local_binary' };
+      }
+    }
+  } catch {
+    // Ignore FS errors
+  }
+
+  return { available: false, executablePath: null, wsEndpoint: null, mode: 'none' };
+}
+
+export function discoverRuntimeCapabilities() {
+  const pw = resolvePlaywrightChromium();
   const npmProbe = probeBinary('npm');
   const gitProbe = probeBinary('git');
 
@@ -202,8 +265,13 @@ export function discoverRuntimeCapabilities() {
       npm: npmProbe,
       git: gitProbe,
       playwright_chromium: {
-        available: hasPlaywright,
-        reason: hasPlaywright ? null : 'Playwright/Chromium binary is not installed in this runtime.',
+        available: pw.available,
+        mode: pw.mode,
+        executable_path: pw.executablePath,
+        ws_endpoint: pw.wsEndpoint,
+        reason: pw.available
+          ? null
+          : 'Playwright/Chromium binary not detected. Supply CHROMIUM_PATH or remote PLAYWRIGHT_WS_ENDPOINT.',
       },
     },
   };
