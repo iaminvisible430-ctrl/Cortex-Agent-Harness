@@ -212,7 +212,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   const activeClientDemo = CLIENT_DEMOS[selectedClient];
 
   return (
-    <div className="min-h-dvh w-full overflow-x-hidden bg-[#F7F7FA] text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
+    <div className="cortex-landing min-h-dvh w-full overflow-x-hidden bg-[#F7F7FA] text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       {/* Top Bar: 3 balanced zones, single row, zero pill clutter */}
       <header className="sticky top-0 z-40 h-16 border-b border-slate-200/80 bg-[#F7F7FA]/90 backdrop-blur-md dark:border-slate-800/80 dark:bg-[#090D16]/90">
         <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
@@ -283,11 +283,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 className="font-display font-bold tracking-tight text-slate-950 dark:text-white"
                 style={{ fontSize: 'clamp(2.25rem, 4.1vw, 3.55rem)', lineHeight: 1.08 }}
               >
-                Free MCP infrastructure for every AI agent. Zero AI brain paywall.
+                One control plane. Every AI agent. Your entire engineering stack.
               </h1>
 
               <p className="max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-300">
-                Connect any AI agent to 16 production development MCP servers—GitHub, Vercel, browser inspection, terminal execution, databases, and full app builders—without paying for a bundled AI subscription.
+                Cortex gives AI agents a connected engineering environment: GitHub and Vercel workflows, browser QA, terminal execution, project workspaces, app building, and persistent context. Bring the AI you already use. Cortex supplies the tools and the control plane.
               </p>
 
               <p className="max-w-xl text-sm leading-relaxed text-slate-500 dark:text-slate-400">
@@ -312,7 +312,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   className="inline-flex min-h-[46px] items-center justify-center gap-2.5 rounded-xl bg-[#111827] px-6 py-3 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
                 >
                   <McpAppIcon id="google" size="xs" />
-                  <span>{authLoading ? 'Opening Google Sign-In...' : 'Sign in with Google to Launch Panel'}</span>
+                  <span>{authLoading ? 'Opening Google Sign-In...' : 'Launch your workspace'}</span>
                   <ArrowRight className="h-4 w-4" />
                 </button>
 
@@ -320,7 +320,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   href="#integrations"
                   className="inline-flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  <span>Browse 16 Connected Apps</span>
+                  <span>Explore the MCP ecosystem</span>
                 </a>
               </div>
 
@@ -473,7 +473,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 Why developers choose Cortex
               </div>
               <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
-                Keep your tools and projects even when an AI provider throttles your quota.
+                Your tools stay connected. Your AI choice stays yours.
               </h2>
             </div>
 

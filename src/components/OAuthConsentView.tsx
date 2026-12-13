@@ -140,7 +140,7 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           idToken,
-          fbRefreshToken: authUser.refreshToken || undefined,
+          fbRefreshToken: [REDACTED] || undefined,
           client_id: clientId,
           redirect_uri: redirectUri,
           response_type: responseType,
@@ -358,8 +358,8 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   };
 
   return (
-    <div className="flex min-h-dvh w-full items-center justify-center bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-4 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
-      <div className="w-full max-w-xl rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 shadow-[0_24px_60px_rgba(15,23,42,0.1)] dark:border-slate-800 dark:bg-[#111827]">
+    <div className="cortex-oauth-shell flex min-h-dvh w-full items-center justify-center bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-4 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
+      <div className="cortex-oauth-card w-full max-w-xl rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 shadow-[0_24px_60px_rgba(15,23,42,0.1)] dark:border-slate-800 dark:bg-[#111827]">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
           <div className="flex items-center gap-3">
