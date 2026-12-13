@@ -855,6 +855,14 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
   tool('get_available_tools', 'workflow_orchestration', 'List registered MCP tools filtered optionally by module or permission level.', {
     module: { type: 'string' },
   }),
+  tool('get_agent_runtime_context', 'agent_intelligence', 'Return read-only capabilities, protocol, modules, permission classes, and connected agent identity. Cortex provides execution; the connected AI provides reasoning.', {}),
+  tool('inspect_tool_contract', 'agent_intelligence', 'Inspect the exact input schema and permission contract for a registered Cortex tool before execution.', {
+    tool_name: { type: 'string', description: 'Exact registered Cortex tool name.' },
+  }, { required: ['tool_name'] }),
+  tool('validate_tool_arguments', 'agent_intelligence', 'Validate proposed arguments against a registered Cortex tool schema without executing it.', {
+    tool_name: { type: 'string', description: 'Exact registered Cortex tool name.' },
+    arguments: { type: 'object', description: 'Arguments to validate.' },
+  }, { required: ['tool_name', 'arguments'] }),
   tool('plan_workflow', 'workflow_orchestration', 'Generate a dry-run step-by-step execution plan for a named or custom workflow.', {
     workflow_name: {
       type: 'string',
@@ -931,6 +939,33 @@ function wrapLegacy(payload: unknown, isError = false): CoreToolMcpOutput {
 
 function getAppIdArg(args: Record<string, unknown>): string {
   return String(args.project_id ?? args.appId ?? '').trim();
+}
+
+function validateToolArgs(value: unknown, schema: Record<string, unknown>, path: string, errors: string[]): void {
+  const expected = typeof schema.type === 'string' ? schema.type : undefined;
+  const actual = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
+  if (expected && expected !== actual && !(expected === 'integer' && typeof value === 'number' && Number.isInteger(value))) {
+    errors.push(`${path}: expected ${expected}, received ${actual}`);
+    return;
+  }
+  if (typeof value === 'string') {
+    if (typeof schema.minLength === 'number' && value.length < schema.minLength) errors.push(`${path}: shorter than minimum length`);
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) errors.push(`${path}: longer than maximum length`);
+    if (typeof schema.pattern === 'string') { try { if (!new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern mismatch`); } catch { /* invalid schema pattern: skip */ } }
+  }
+  if (typeof value === 'number') {
+    if (typeof schema.minimum === 'number' && value < schema.minimum) errors.push(`${path}: below minimum ${schema.minimum}`);
+    if (typeof schema.maximum === 'number' && value > schema.maximum) errors.push(`${path}: above maximum ${schema.maximum}`);
+    if (expected === 'integer' && !Number.isInteger(value)) errors.push(`${path}: must be an integer`);
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.some((item) => Object.is(item, value))) errors.push(`${path}: value is not an allowed enum member`);
+  if (expected === 'object' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const objectValue = value as Record<string, unknown>;
+    const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<string, Record<string, unknown>>;
+    const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [];
+    for (const key of required) if (!(key in objectValue)) errors.push(`${path}.${key}: required field missing`);
+    for (const [key, child] of Object.entries(objectValue)) if (props[key]) validateToolArgs(child, props[key], `${path}.${key}`, errors);
+  }
 }
 
 export async function executeCortexCoreTool(
@@ -3515,6 +3550,41 @@ export async function executeCortexCoreTool(
           description: t.description,
         }));
         return finishOk(`Listed ${list.length} tools`, wrapStructured(makeToolResult('success', `${list.length} tool(s) available.`, { operation_id: op.operation_id, data: { count: list.length, tools: list } })));
+      }
+
+      case 'get_agent_runtime_context': {
+        const modules = [...new Set(CORTEX_CORE_TOOLS.map((item) => item.module))].sort();
+        const toolsByModule = Object.fromEntries(modules.map((moduleName) => [moduleName, CORTEX_CORE_TOOLS.filter((item) => item.module === moduleName).length]));
+        return finishOk('Returned agent runtime context', wrapStructured(makeToolResult('success', 'Read-only agent runtime context.', {
+          operation_id: op.operation_id,
+          data: {
+            platform: 'Cortex MCP',
+            agent: { identity: effectiveClientName, explicitly_identified: hasExplicitIdentity },
+            protocol: { name: 'MCP', transport: 'JSON-RPC over authenticated HTTP' },
+            registry: { tool_count: CORTEX_CORE_TOOLS.length, modules, tools_by_module: toolsByModule, permission_classes: [...new Set(CORTEX_CORE_TOOLS.map((item) => item.permission))].sort() },
+            guarantees: ['Structured tool results', 'Operation and correlation IDs', 'Permission-aware execution', 'Approval-gated production operations'],
+            caveats: ['Telemetry is process-local and may reset when an instance restarts.', 'This tool reports capabilities; the connected AI makes all reasoning and execution decisions.'],
+          },
+        })));
+      }
+      case 'inspect_tool_contract': {
+        const toolName = String(args.tool_name ?? '').trim();
+        const definition = CORTEX_CORE_TOOLS.find((item) => item.name === toolName);
+        if (!definition) return trackAndFail('TOOL_NOT_FOUND', `No registered tool named "${toolName}".`, 'not_found');
+        return finishOk(`Inspected ${toolName}`, wrapStructured(makeToolResult('success', `Contract for ${toolName}.`, { operation_id: op.operation_id, data: definition })));
+      }
+      case 'validate_tool_arguments': {
+        const toolName = String(args.tool_name ?? '').trim();
+        const definition = CORTEX_CORE_TOOLS.find((item) => item.name === toolName);
+        if (!definition) return trackAndFail('TOOL_NOT_FOUND', `No registered tool named "${toolName}".`, 'not_found');
+        const proposed = args.arguments;
+        if (!proposed || typeof proposed !== 'object' || Array.isArray(proposed)) return trackAndFail('VALIDATION_ERROR', 'arguments must be a JSON object.', 'validation');
+        const errors: string[] = [];
+        validateToolArgs(proposed, definition.inputSchema, 'arguments', errors);
+        return finishOk(`Validated arguments for ${toolName}`, wrapStructured(makeToolResult(errors.length ? 'error' : 'success', errors.length ? 'Arguments failed schema validation.' : 'Arguments satisfy the published schema.', {
+          operation_id: op.operation_id,
+          data: { tool_name: toolName, valid: errors.length === 0, errors, schema: definition.inputSchema },
+        }), errors.length > 0));
       }
 
       case 'plan_workflow': {
