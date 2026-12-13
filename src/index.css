@@ -21,3 +21,30 @@
 #root aside nav button[class*="bg-white"] { background:rgba(255,255,255,.86)!important;color:#19251b!important;box-shadow:0 4px 14px rgba(27,45,30,.06)!important; }
 .dark #root aside nav button[class*="bg-white"] { background:rgba(198,243,107,.10)!important;color:#e8f5d8!important; }
 @media(max-width:767px) { #root > div:has(aside) { background:#f4f5ef!important; } .dark #root > div:has(aside) { background:#0b120e!important; } #root > div:has(aside) > div { border:0!important;border-radius:0!important; } }
+
+/* Consent-first layout: the permission decision is the primary task on this route. */
+.cortex-oauth-card{display:flex;flex-direction:column}
+.cortex-oauth-card>div:nth-child(1){order:1}
+.cortex-oauth-card>div:nth-child(2){order:2}
+.cortex-oauth-card>div:nth-child(4){order:3}
+.cortex-oauth-card>div:nth-child(3){order:4;margin-top:24px!important;padding-top:18px;border-top:1px solid rgba(120,126,153,.14)}
+.cortex-oauth-card>div:nth-child(4)>div>div:first-child{align-items:center}
+.cortex-oauth-card>div:nth-child(4) h2{font-size:clamp(25px,3.5vw,34px)!important}
+.cortex-oauth-card>div:nth-child(4) h2:before{content:"APPLICATION ACCESS";display:block;margin-bottom:10px;color:#8b75ff;font:500 9px var(--font-mono);letter-spacing:.2em}
+.cortex-oauth-card>div:nth-child(4) [class*="PKCE"]{border-radius:999px!important;padding:7px 11px!important;box-shadow:0 0 0 4px rgba(16,185,129,.055)}
+.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2){position:relative;border:1px solid transparent!important;border-radius:20px!important;padding:19px!important;background:linear-gradient(rgba(246,245,253,.92),rgba(246,245,253,.92)) padding-box,linear-gradient(120deg,rgba(139,117,255,.42),rgba(89,211,226,.34),rgba(215,242,138,.3)) border-box!important}
+.dark .cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2){background:linear-gradient(rgba(23,23,43,.92),rgba(23,23,43,.92)) padding-box,linear-gradient(120deg,rgba(139,117,255,.5),rgba(89,211,226,.35),rgba(215,242,138,.2)) border-box!important}
+.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child>div{min-height:86px;padding:13px;border:1px solid rgba(120,126,153,.14);border-radius:14px;background:rgba(255,255,255,.72)}
+.dark .cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child>div{background:rgba(255,255,255,.035);border-color:rgba(167,151,255,.14)}
+.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child>div>div:last-child{margin-top:4px;line-height:1.55}
+.cortex-oauth-card>div:nth-child(4)>div>div:last-child{padding-top:4px}
+.cortex-oauth-card>div:nth-child(4)>div>div:last-child button:last-child{box-shadow:0 10px 30px rgba(116,95,223,.25)}
+.cortex-hero>div>div:first-child>div:first-child{display:inline-flex;align-items:center;gap:9px;padding:9px 13px;border:1px solid rgba(139,117,255,.22);border-radius:999px;background:rgba(255,255,255,.56);box-shadow:0 5px 22px rgba(75,66,150,.06);backdrop-filter:blur(12px)}
+.dark .cortex-hero>div>div:first-child>div:first-child{background:rgba(139,117,255,.08)}
+.cortex-hero>div>div:first-child>div:first-child:before{content:"";width:7px;height:7px;border-radius:50%;background:#a6d86e;box-shadow:0 0 12px rgba(166,216,110,.8)}
+.cortex-hero>div>div:first-child h1{background:linear-gradient(112deg,#151526 0%,#51468f 43%,#6b60c9 68%,#1b2635 100%);background-clip:text;-webkit-background-clip:text;color:transparent}
+.dark .cortex-hero>div>div:first-child h1{background:linear-gradient(112deg,#fff 0%,#c5baff 42%,#8de1e9 76%,#f1f4dc 100%);background-clip:text;-webkit-background-clip:text;color:transparent}
+.cortex-pkce-flow [class*="rounded-2xl"]{border-radius:22px!important;background:linear-gradient(145deg,rgba(255,255,255,.9),rgba(246,246,253,.82))!important;border-color:rgba(139,117,255,.16)!important;box-shadow:0 12px 34px rgba(44,39,88,.055)}
+.dark .cortex-pkce-flow [class*="rounded-2xl"]{background:linear-gradient(145deg,#191a2c,#121422)!important;border-color:rgba(139,117,255,.18)!important}
+@media(max-width:640px){.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child{grid-template-columns:1fr}.cortex-oauth-card>div:nth-child(4)>div>div:nth-child(2)>div:last-child>div{min-height:0}}
