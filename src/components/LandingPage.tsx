@@ -276,18 +276,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             {/* Hero Left: Value Proposition */}
             <div className="lg:col-span-6 space-y-6">
               <div className="font-mono text-xs font-medium tracking-wide text-[#6D5DF6] dark:text-[#A78BFA]">
-                Cortex | The Development Model Context Protocol Panel of AI Agents
+                THE ENGINEERING CONTROL PLANE · BUILT FOR AI AGENTS
               </div>
 
               <h1
                 className="font-display font-bold tracking-tight text-slate-950 dark:text-white"
                 style={{ fontSize: 'clamp(2.25rem, 4.1vw, 3.55rem)', lineHeight: 1.08 }}
               >
-                One control plane. Every AI agent. Your entire engineering stack.
+                The command center for AI-powered engineering.
               </h1>
 
               <p className="max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-300">
-                Cortex gives AI agents a connected engineering environment: GitHub and Vercel workflows, browser QA, terminal execution, project workspaces, app building, and persistent context. Bring the AI you already use. Cortex supplies the tools and the control plane.
+                Bring your AI agents into one governed workspace. Orchestrate code, deployments, browser QA, terminal workflows, connected MCP servers, and persistent project context from a single control plane. Keep your preferred AI model—the engineering environment stays yours.
               </p>
 
               <p className="max-w-xl text-sm leading-relaxed text-slate-500 dark:text-slate-400">
