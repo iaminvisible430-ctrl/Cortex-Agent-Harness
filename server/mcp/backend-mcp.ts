@@ -668,14 +668,26 @@ export async function listAccountAppsForUserAsync(
     await hydrateUserFromLiveDevice(uid);
   }
   const userMap = ensureUserAppsMap(uid);
-  if (userMap.size <= 1 && userMap.has('app_73375bfbaf')) {
+  // A warm instance can contain seeded apps while still missing projects created
+  // on another Vercel instance. Do not use local map size as evidence that the
+  // account cache is complete: /tmp and globalThis are instance-local.
+  // Always reconcile the durable upstream bundle before returning the account list.
+  try {
     const upstream = await fetchUpstreamBridgeUserBundle(uid);
     if (upstream && Array.isArray(upstream.apps) && upstream.apps.length > 0) {
+      let changed = false;
       for (const app of upstream.apps) {
-        userMap.set(app.id, { ...app, ownerId: uid });
+        if (!app?.id) continue;
+        const current = userMap.get(app.id);
+        if (!current || (app.updatedAt ?? 0) >= current.updatedAt) {
+          userMap.set(app.id, { ...app, ownerId: uid });
+          changed = true;
+        }
       }
-      persistAppsMap();
+      if (changed) persistAppsMap();
     }
+  } catch {
+    // Keep local/Firestore reads available if the optional bridge is offline.
   }
   if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
