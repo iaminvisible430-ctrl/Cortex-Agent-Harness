@@ -545,6 +545,29 @@ export function createApiApp(): express.Express {
     res.json(status);
   });
 
+  app.post('/api/oauth/providers/sync-cloud', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    const idToken = extractBearerToken(req);
+    const fbRefreshToken = extractFirebaseRefreshHeader(req);
+    if (!user) {
+      res.status(401).json({ error: 'Sign in required for cloud sync.' });
+      return;
+    }
+    rememberUserFirebaseTokens(user.uid, {
+      ...(idToken ? { idToken } : {}),
+      ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
+    });
+    const backfilled = await syncProviderCookiesToCloud(req, user.uid, idToken || undefined);
+    const status = await getProviderConnectionsStatusAsync(req, {
+      uid: user.uid,
+      fbIdToken: idToken,
+      fbRefreshToken,
+      verify: true,
+      res,
+    });
+    res.json({ ok: true, backfilled, ...status });
+  });
+
   app.get('/api/oauth/providers/:provider/url', async (req: Request, res: Response) => {
     const rawProvider = req.params.provider;
     if (rawProvider !== 'github' && rawProvider !== 'vercel') {

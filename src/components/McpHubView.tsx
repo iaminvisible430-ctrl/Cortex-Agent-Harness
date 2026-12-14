@@ -403,7 +403,21 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
   const handleSyncProvidersToCloud = async () => {
     setSyncingProviderCloud(true);
     try {
-      await refreshProviderStatus(true);
+      const idToken = authUser ? await authUser.getIdToken() : null;
+      const fbRefresh = authUser?.refreshToken || '';
+      const res = await fetch('/api/oauth/providers/sync-cloud', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getProviderClientHeaders(),
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
+        },
+      });
+      if (res.ok) {
+        await refreshProviderStatus(true);
+      }
     } finally {
       setSyncingProviderCloud(false);
     }
