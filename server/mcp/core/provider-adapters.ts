@@ -13,6 +13,17 @@ import {
 } from './contracts.ts';
 import { inspectProjectIntelligence } from './framework-intel.ts';
 
+export class ProviderHttpError extends Error {
+  status: number;
+  provider: 'github' | 'vercel';
+  constructor(provider: 'github' | 'vercel', status: number, message: string) {
+    super(message);
+    this.name = 'ProviderHttpError';
+    this.status = status;
+    this.provider = provider;
+  }
+}
+
 function ghHeaders(token: string) {
   return {
     Authorization: `Bearer ${token}`,
@@ -40,7 +51,7 @@ export async function ghListRepositories(token: string, perPage = 30) {
 
   if (!res.ok || !Array.isArray(data)) {
     const msg = !Array.isArray(data) ? data.message : undefined;
-    throw new Error(msg || `GitHub list repositories failed (${res.status})`);
+    throw new ProviderHttpError('github', res.status, msg || `GitHub list repositories failed (${res.status})`);
   }
   return data.map((r) => ({
     id: r.id,
@@ -80,7 +91,7 @@ export async function ghCreateRepository(
     message?: string;
   };
   if (!res.ok || !json.html_url) {
-    throw new Error(json.message || `GitHub create repository failed (${res.status})`);
+    throw new ProviderHttpError('github', res.status, json.message || `GitHub create repository failed (${res.status})`);
   }
   return {
     id: json.id,
@@ -106,7 +117,7 @@ export async function ghGetRepositoryStatus(token: string, ownerRepo: string, br
     message?: string;
   };
   if (!repoRes.ok || !repo.full_name) {
-    throw new Error(repo.message || `Repository not found: ${ownerRepo}`);
+    throw new ProviderHttpError('github', repoRes.status, repo.message || `Repository not found: ${ownerRepo}`);
   }
   const targetBranch = branch || repo.default_branch || 'main';
   const [branchesRes, commitsRes] = await Promise.all([
@@ -148,7 +159,7 @@ export async function ghCreateBranch(token: string, ownerRepo: string, newBranch
   );
   const refJson = (await refRes.json().catch(() => ({}))) as { object?: { sha?: string }; message?: string };
   if (!refRes.ok || !refJson.object?.sha) {
-    throw new Error(refJson.message || `Base branch "${baseBranch}" not found`);
+    throw new ProviderHttpError('github', refRes.status, refJson.message || `Base branch "${baseBranch}" not found`);
   }
   const createRes = await fetch(`https://api.github.com/repos/${ownerRepo}/git/refs`, {
     method: 'POST',
@@ -160,7 +171,7 @@ export async function ghCreateBranch(token: string, ownerRepo: string, newBranch
   });
   const created = (await createRes.json().catch(() => ({}))) as { ref?: string; message?: string };
   if (!createRes.ok) {
-    throw new Error(created.message || `Failed to create branch "${newBranch}"`);
+    throw new ProviderHttpError('github', createRes.status, created.message || `Failed to create branch "${newBranch}"`);
   }
   return { owner_repo: ownerRepo, branch: newBranch, from_branch: baseBranch, sha: refJson.object.sha };
 }
@@ -182,7 +193,7 @@ export async function ghGetGitDiffVsProject(
     message?: string;
   };
   if (!treeRes.ok || !Array.isArray(treeJson.tree)) {
-    throw new Error(treeJson.message || `Unable to fetch Git tree for ${ownerRepo}@${targetBranch}`);
+    throw new ProviderHttpError('github', treeRes.status, treeJson.message || `Unable to fetch Git tree for ${ownerRepo}@${targetBranch}`);
   }
 
   const remoteShas = new Map<string, string>();
@@ -246,7 +257,7 @@ export async function ghCommitAndPushChanges(params: {
   const refData = (await refRes.json().catch(() => ({}))) as { object?: { sha?: string }; message?: string };
   const baseCommitSha = refData.object?.sha;
   if (!refRes.ok || !baseCommitSha) {
-    throw new Error(refData.message || `Could not resolve branch heads/${branch}`);
+    throw new ProviderHttpError('github', refRes.status, refData.message || `Could not resolve branch heads/${branch}`);
   }
 
   const baseCommitRes = await fetch(
@@ -274,7 +285,7 @@ export async function ghCommitAndPushChanges(params: {
     });
     const blobJson = (await blobRes.json().catch(() => ({}))) as { sha?: string; message?: string };
     if (!blobRes.ok || !blobJson.sha) {
-      throw new Error(blobJson.message || `Failed to create blob for ${clean}`);
+      throw new ProviderHttpError('github', blobRes.status, blobJson.message || `Failed to create blob for ${clean}`);
     }
     treeItems.push({ path: clean, mode: '100644', type: 'blob', sha: blobJson.sha });
   }
@@ -290,7 +301,7 @@ export async function ghCommitAndPushChanges(params: {
   });
   const treeJson = (await treeRes.json().catch(() => ({}))) as { sha?: string; message?: string };
   if (!treeRes.ok || !treeJson.sha) {
-    throw new Error(treeJson.message || 'Failed to create Git tree');
+    throw new ProviderHttpError('github', treeRes.status, treeJson.message || 'Failed to create Git tree');
   }
 
   const commitRes = await fetch(`https://api.github.com/repos/${params.ownerRepo}/git/commits`, {
@@ -308,7 +319,7 @@ export async function ghCommitAndPushChanges(params: {
     message?: string;
   };
   if (!commitRes.ok || !commitJson.sha) {
-    throw new Error(commitJson.message || 'Failed to create Git commit');
+    throw new ProviderHttpError('github', commitRes.status, commitJson.message || 'Failed to create Git commit');
   }
 
   const updateRes = await fetch(
@@ -321,7 +332,7 @@ export async function ghCommitAndPushChanges(params: {
   );
   if (!updateRes.ok) {
     const err = (await updateRes.json().catch(() => ({}))) as { message?: string };
-    throw new Error(err.message || 'Failed to fast-forward branch ref (possible merge conflict)');
+    throw new ProviderHttpError('github', updateRes.status, err.message || 'Failed to fast-forward branch ref (possible merge conflict)');
   }
 
   return {
@@ -498,7 +509,7 @@ export async function ghPullOrImportRepository(params: {
     message?: string;
   };
   if (!treeRes.ok || !Array.isArray(treeJson.tree)) {
-    throw new Error(treeJson.message || 'Unable to read repository file tree');
+    throw new ProviderHttpError('github', treeRes.status, treeJson.message || 'Unable to read repository file tree');
   }
 
   const allBlobNodes = treeJson.tree.filter((n) => n.type === 'blob' && Boolean(n.path));
@@ -634,7 +645,7 @@ export async function ghCompareCommits(token: string, ownerRepo: string, base: s
     message?: string;
   };
   if (!res.ok) {
-    throw new Error(json.message || `GitHub compare failed (${res.status})`);
+    throw new ProviderHttpError('github', res.status, json.message || `GitHub compare failed (${res.status})`);
   }
   return {
     status: json.status,
@@ -671,7 +682,7 @@ export async function ghCreatePullRequest(params: {
     message?: string;
   };
   if (!res.ok || !json.html_url) {
-    throw new Error(json.message || `Failed to create pull request (${res.status})`);
+    throw new ProviderHttpError('github', res.status, json.message || `Failed to create pull request (${res.status})`);
   }
   return { number: json.number, url: json.html_url, state: json.state };
 }
@@ -690,7 +701,7 @@ export async function ghGetPullRequest(token: string, ownerRepo: string, pullNum
     changed_files?: number;
     message?: string;
   };
-  if (!res.ok) throw new Error(json.message || `PR #${pullNumber} not found`);
+  if (!res.ok) throw new ProviderHttpError('github', res.status, json.message || `PR #${pullNumber} not found`);
   return {
     number: json.number,
     title: json.title,
@@ -714,7 +725,7 @@ export async function ghListIssues(token: string, ownerRepo: string, state: 'ope
     pull_request?: unknown;
   }> | { message?: string };
   if (!res.ok || !Array.isArray(json)) {
-    throw new Error((!Array.isArray(json) ? json.message : undefined) || `Failed to list issues (${res.status})`);
+    throw new ProviderHttpError('github', res.status, (!Array.isArray(json) ? json.message : undefined) || `Failed to list issues (${res.status})`);
   }
   return json
     .filter((i) => !i.pull_request)
@@ -925,7 +936,7 @@ export async function vercelDeployProjectNormalized(params: {
     }
     if (!res.ok || !json.url) {
       incMetric('provider_request_errors_total', 1);
-      throw new Error(json.error?.message || `Vercel deployment failed (HTTP ${res.status})`);
+      throw new ProviderHttpError('vercel', res.status, json.error?.message || `Vercel deployment failed (HTTP ${res.status})`);
     }
     return json;
   });
@@ -986,7 +997,7 @@ export async function vercelGetDeploymentStatusReal(
     error?: { message?: string };
   };
   if (!res.ok) {
-    throw new Error(json.error?.message || `Unable to fetch deployment status (${res.status})`);
+    throw new ProviderHttpError('vercel', res.status, json.error?.message || `Unable to fetch deployment status (${res.status})`);
   }
   const normalized = normalizeVercelReadyState(json.readyState);
   return {
@@ -1017,7 +1028,7 @@ export async function vercelGetDeploymentLogsReal(
   );
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    throw new Error(err.error?.message || `Failed to fetch Vercel deployment logs (${res.status})`);
+    throw new ProviderHttpError('vercel', res.status, err.error?.message || `Failed to fetch Vercel deployment logs (${res.status})`);
   }
   const text = await res.text();
   let events: Array<{ type?: string; created?: number; payload?: { text?: string }; text?: string }> = [];
@@ -1068,7 +1079,7 @@ export async function vercelListDeploymentsReal(
     error?: { message?: string };
   };
   if (!res.ok) {
-    throw new Error(json.error?.message || `Failed to list Vercel deployments (${res.status})`);
+    throw new ProviderHttpError('vercel', res.status, json.error?.message || `Failed to list Vercel deployments (${res.status})`);
   }
   return (json.deployments ?? []).map((d) => ({
     deployment_id: d.uid,
@@ -1088,7 +1099,7 @@ export async function vercelCancelDeploymentReal(vercelToken: string, deployment
     { method: 'PATCH', headers: { Authorization: `Bearer ${vercelToken}` } },
   );
   const json = (await res.json().catch(() => ({}))) as { id?: string; readyState?: string; error?: { message?: string } };
-  if (!res.ok) throw new Error(json.error?.message || `Cancel deployment failed (${res.status})`);
+  if (!res.ok) throw new ProviderHttpError('vercel', res.status, json.error?.message || `Cancel deployment failed (${res.status})`);
   return { deployment_id: json.id || deploymentId, status: normalizeVercelReadyState(json.readyState || 'CANCELED') };
 }
 
@@ -1110,7 +1121,7 @@ export async function vercelPromoteOrRollbackReal(params: {
   });
   const json = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
   if (!res.ok) {
-    throw new Error(json.error?.message || `Vercel ${params.mode} failed (${res.status})`);
+    throw new ProviderHttpError('vercel', res.status, json.error?.message || `Vercel ${params.mode} failed (${res.status})`);
   }
   return { ok: true, mode: params.mode, project_id: params.projectId, deployment_id: params.deploymentId };
 }
@@ -1138,7 +1149,7 @@ export async function vercelConfigureDomainReal(params: {
     verified?: boolean;
     error?: { message?: string };
   };
-  if (!res.ok) throw new Error(json.error?.message || `Domain configuration failed (${res.status})`);
+  if (!res.ok) throw new ProviderHttpError('vercel', res.status, json.error?.message || `Domain configuration failed (${res.status})`);
   return { domain: json.name || params.domain, verified: Boolean(json.verified) };
 }
 

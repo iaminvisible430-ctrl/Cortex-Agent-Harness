@@ -550,16 +550,19 @@ export async function saveSealedProviderRecordToFirestoreRest(
 ): Promise<boolean> {
   if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
-  if (!base || !idToken || !uid || sealedValue.length > 3900) return false;
+  if (!base || !idToken || !uid || sealedValue.length > 4000) return false;
   const cleanId = sanitizeDocId(`oauth_${provider}`);
   const docName = `${base.docsRoot}/users/${uid}/memories/${cleanId}`;
   const docUrl = `https://firestore.googleapis.com/v1/${docName}`;
   const commitUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}:commit`;
 
-  try {
+  const attemptCommit = async (): Promise<{ ok: boolean; status: number }> => {
     const existingRes = await fetch(docUrl, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
+    if (!existingRes.ok && existingRes.status !== 404) {
+      return { ok: false, status: existingRes.status };
+    }
     const exists = existingRes.ok;
     const existingDoc = exists
       ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
@@ -567,7 +570,7 @@ export async function saveSealedProviderRecordToFirestoreRest(
 
     if (exists && existingDoc?.fields) {
       const existingVal = fromFirestoreValue(existingDoc.fields.value);
-      if (existingVal === sealedValue) return true;
+      if (existingVal === sealedValue) return { ok: true, status: 200 };
     }
 
     const fields: Record<string, FirestoreValue> = {
@@ -612,7 +615,18 @@ export async function saveSealedProviderRecordToFirestoreRest(
       const errText = await writeRes.text().catch(() => '');
       console.warn(`[firestore-rest] Failed saving oauth_${provider} (${writeRes.status}): ${errText.slice(0, 200)}`);
     }
-    return ok;
+    return { ok, status: writeRes.status };
+  };
+
+  try {
+    const first = await attemptCommit();
+    if (first.ok) return true;
+    // Retry once on concurrent create/update precondition conflict (400 / 409)
+    if (first.status === 400 || first.status === 409) {
+      const retry = await attemptCommit();
+      return retry.ok;
+    }
+    return false;
   } catch (err) {
     console.warn(`[firestore-rest] Error saving oauth_${provider}:`, err instanceof Error ? err.message : err);
     return false;

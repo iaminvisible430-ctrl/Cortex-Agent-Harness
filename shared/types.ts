@@ -125,6 +125,7 @@ export interface ProviderOAuthStatus {
   provider: OAuthProviderId;
   configured: boolean;
   connected: boolean;
+  cloudSynced?: boolean;
   callbackUrl: string;
   pkceSupported: boolean;
   authMode?: 'pkce' | 'integration' | 'token';

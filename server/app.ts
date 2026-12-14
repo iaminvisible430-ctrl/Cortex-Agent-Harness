@@ -89,9 +89,10 @@ import {
   getConnectedVercelCredentialsAsync,
   getProviderConnectionsStatusAsync,
   handleProviderOAuthCallback,
-  invalidateProviderTokenIfUnauthorized,
   isAllowedRequestOrigin,
   pushAppToGithubReal,
+  recoverOrValidateProviderToken,
+  syncProviderCookiesToCloud,
 } from './mcp/provider-oauth.ts';
 import {
   readAiVaultAsync,
@@ -865,11 +866,13 @@ export function createApiApp(): express.Express {
     recordManagedUserLogin(user);
     const body = (req.body ?? {}) as { fbRefreshToken?: string };
     const cleanRef = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined;
+    const bearerIdToken = extractBearerToken(req);
     rememberUserFirebaseTokens(user.uid, {
-      idToken: extractBearerToken(req),
+      idToken: bearerIdToken,
       refreshToken: cleanRef,
     });
     setPreviewSessionCookie(req, res, user.uid, cleanRef);
+    await syncProviderCookiesToCloud(req, user.uid, bearerIdToken || undefined).catch(() => false);
     const cfg = getPublicAdminStorageConfig();
     res.json({
       ok: true,
@@ -1357,12 +1360,48 @@ export function createApiApp(): express.Express {
 
     try {
       const body = (req.body ?? {}) as { projectName?: string };
-      const deployed = await deployAppToVercelReal(
-        vercelToken,
-        appRecord,
-        body.projectName,
-        vercelCreds?.teamId,
-      );
+      let deployed: Awaited<ReturnType<typeof deployAppToVercelReal>>;
+      try {
+        deployed = await deployAppToVercelReal(
+          vercelToken,
+          appRecord,
+          body.projectName,
+          vercelCreds?.teamId,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
+        const httpStatus = (err as { status?: number })?.status;
+        if (httpStatus === 401 || (httpStatus === undefined && /401|unauthorized|invalid token|not authorized/i.test(msg))) {
+          const rec = await recoverOrValidateProviderToken('vercel', {
+            req,
+            uid: user.uid,
+            fbIdToken: idToken,
+            failedToken: vercelToken,
+            httpStatus,
+            reason: msg,
+          });
+          if (rec.recovered && rec.token) {
+            deployed = await deployAppToVercelReal(
+              rec.token,
+              appRecord,
+              body.projectName,
+              rec.teamId ?? vercelCreds?.teamId,
+            );
+          } else if (rec.invalidated) {
+            res.status(401).json({
+              error: 'vercel_not_connected',
+              authRequired: true,
+              provider: 'vercel',
+              message: msg,
+            });
+            return;
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       await recordMcpActivityForUser(
         user.uid,
         {
@@ -1379,21 +1418,6 @@ export function createApiApp(): express.Express {
       res.json({ ok: true, ...deployed });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
-      if (/401|unauthorized|invalid token|not authorized/i.test(msg)) {
-        await invalidateProviderTokenIfUnauthorized('vercel', {
-          req,
-          uid: user.uid,
-          fbIdToken: idToken,
-          reason: msg,
-        });
-        res.status(401).json({
-          error: 'vercel_not_connected',
-          authRequired: true,
-          provider: 'vercel',
-          message: msg,
-        });
-        return;
-      }
       res.status(400).json({ error: msg });
     }
   });
@@ -1432,12 +1456,48 @@ export function createApiApp(): express.Express {
 
     try {
       const body = (req.body ?? {}) as { repositoryName?: string; visibility?: 'public' | 'private' };
-      const pushed = await pushAppToGithubReal(
-        githubToken,
-        appRecord,
-        body.repositoryName,
-        body.visibility === 'private' ? 'private' : 'public',
-      );
+      let pushed: Awaited<ReturnType<typeof pushAppToGithubReal>>;
+      try {
+        pushed = await pushAppToGithubReal(
+          githubToken,
+          appRecord,
+          body.repositoryName,
+          body.visibility === 'private' ? 'private' : 'public',
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
+        const httpStatus = (err as { status?: number })?.status;
+        if (httpStatus === 401 || (httpStatus === undefined && /401|bad credentials|unauthorized|token expired|requires authentication/i.test(msg))) {
+          const rec = await recoverOrValidateProviderToken('github', {
+            req,
+            uid: user.uid,
+            fbIdToken: idToken,
+            failedToken: githubToken,
+            httpStatus,
+            reason: msg,
+          });
+          if (rec.recovered && rec.token) {
+            pushed = await pushAppToGithubReal(
+              rec.token,
+              appRecord,
+              body.repositoryName,
+              body.visibility === 'private' ? 'private' : 'public',
+            );
+          } else if (rec.invalidated) {
+            res.status(401).json({
+              error: 'github_not_connected',
+              authRequired: true,
+              provider: 'github',
+              message: msg,
+            });
+            return;
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       await recordMcpActivityForUser(
         user.uid,
         {
@@ -1454,21 +1514,6 @@ export function createApiApp(): express.Express {
       res.json({ ok: true, ...pushed });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
-      if (/401|bad credentials|unauthorized|token expired|requires authentication/i.test(msg)) {
-        await invalidateProviderTokenIfUnauthorized('github', {
-          req,
-          uid: user.uid,
-          fbIdToken: idToken,
-          reason: msg,
-        });
-        res.status(401).json({
-          error: 'github_not_connected',
-          authRequired: true,
-          provider: 'github',
-          message: msg,
-        });
-        return;
-      }
       res.status(400).json({ error: msg });
     }
   });

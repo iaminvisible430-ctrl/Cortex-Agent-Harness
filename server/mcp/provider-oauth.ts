@@ -59,6 +59,7 @@ interface StoredProviderToken {
   teamId?: string;
   installationId?: string;
   verifiedAt?: number;
+  updatedAt?: number;
   account: ProviderAccountInfo;
 }
 
@@ -83,6 +84,9 @@ interface GlobalProviderOAuthStore {
   clientSessionTokens?: Map<string, { github?: StoredProviderToken; vercel?: StoredProviderToken; updatedAt: number }>;
   lastErrors?: Map<string, LastProviderError>;
   cookieSecret?: Buffer;
+  refreshLocks?: Map<string, Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }>>;
+  lastFirestoreSyncAt?: Map<string, number>;
+  cloudSyncStatus?: Map<string, boolean>;
 }
 
 const g = globalThis as unknown as { __cortexProviderOAuth?: GlobalProviderOAuthStore };
@@ -96,6 +100,27 @@ const sessions = (store.sessions ??= new Map<string, ProviderSessionRecord>());
 const uidTokens = (store.uidTokens ??= new Map());
 const clientSessionTokens = (store.clientSessionTokens ??= new Map());
 const lastErrors = (store.lastErrors ??= new Map());
+const refreshLocks = (store.refreshLocks ??= new Map());
+const lastFirestoreSyncAt = (store.lastFirestoreSyncAt ??= new Map());
+const cloudSyncStatus = (store.cloudSyncStatus ??= new Map());
+
+const FIRESTORE_RECONCILE_TTL_MS = 15_000;
+
+function tokenFreshnessTimestamp(t?: StoredProviderToken): number {
+  if (!t) return 0;
+  return Math.max(t.updatedAt ?? 0, t.verifiedAt ?? 0, t.account?.connectedAt ?? 0);
+}
+
+function isTokenNearExpiry(stored?: StoredProviderToken): boolean {
+  return typeof stored?.expiresAt === 'number' && Date.now() >= stored.expiresAt - 90_000;
+}
+
+function createStatusError(message: string, status: number, provider: OAuthProviderId): Error {
+  const err = new Error(message) as Error & { status?: number; provider?: OAuthProviderId };
+  err.status = status;
+  err.provider = provider;
+  return err;
+}
 
 function getPrimarySealKey(): Buffer {
   return createHash('sha256')
@@ -440,6 +465,22 @@ function getCookieBaseOptions(req: Request, path = '/') {
   };
 }
 
+function compactAndSealToken(stored: StoredProviderToken): string {
+  const sealed = sealAesJson(stored);
+  if (sealed.length <= 3950) return sealed;
+  const compact: StoredProviderToken = {
+    ...stored,
+    account: {
+      id: stored.account.id,
+      username: stored.account.username,
+      name: stored.account.name,
+      ...(stored.account.email ? { email: stored.account.email } : {}),
+      connectedAt: stored.account.connectedAt,
+    },
+  };
+  return sealAesJson(compact);
+}
+
 function readProviderSession(req: Request, uid?: string, clientSessionId?: string): ProviderSessionRecord {
   ensureUidTokensDiskLoaded();
   const cookies = parseCookies(req);
@@ -462,17 +503,21 @@ function readProviderSession(req: Request, uid?: string, clientSessionId?: strin
   if (clientSessionId) {
     const byCs = clientSessionTokens.get(clientSessionId);
     if (byCs) {
-      if (!base.github && byCs.github) base.github = byCs.github;
-      if (!base.vercel && byCs.vercel) base.vercel = byCs.vercel;
+      if (byCs.github && tokenFreshnessTimestamp(byCs.github) > tokenFreshnessTimestamp(base.github)) {
+        base.github = byCs.github;
+      }
+      if (byCs.vercel && tokenFreshnessTimestamp(byCs.vercel) > tokenFreshnessTimestamp(base.vercel)) {
+        base.vercel = byCs.vercel;
+      }
     }
   }
   if (uid) {
     const byUid = uidTokens.get(uid);
     if (byUid) {
-      if (byUid.github && (!base.github || (byUid.github.account?.connectedAt ?? 0) > (base.github.account?.connectedAt ?? 0))) {
+      if (byUid.github && tokenFreshnessTimestamp(byUid.github) > tokenFreshnessTimestamp(base.github)) {
         base.github = byUid.github;
       }
-      if (byUid.vercel && (!base.vercel || (byUid.vercel.account?.connectedAt ?? 0) > (base.vercel.account?.connectedAt ?? 0))) {
+      if (byUid.vercel && tokenFreshnessTimestamp(byUid.vercel) > tokenFreshnessTimestamp(base.vercel)) {
         base.vercel = byUid.vercel;
       }
     }
@@ -486,6 +531,9 @@ async function persistProviderTokenToStores(
   opts?: { uid?: string; fbIdToken?: string | null; clientSessionId?: string },
 ): Promise<boolean> {
   ensureUidTokensDiskLoaded();
+  if (!stored.updatedAt) {
+    stored.updatedAt = Math.max(stored.verifiedAt ?? 0, stored.account?.connectedAt ?? 0, Date.now());
+  }
   if (opts?.clientSessionId) {
     const curCs = clientSessionTokens.get(opts.clientSessionId) ?? { updatedAt: Date.now() };
     curCs[provider] = stored;
@@ -504,9 +552,13 @@ async function persistProviderTokenToStores(
       cloudSaved = await saveSealedProviderRecordToFirestoreRest(
         opts.uid,
         provider,
-        sealAesJson(stored),
+        compactAndSealToken(stored),
         idToken,
       );
+    }
+    cloudSyncStatus.set(`${opts.uid}:${provider}`, cloudSaved);
+    if (cloudSaved) {
+      lastFirestoreSyncAt.set(`${opts.uid}:${provider}`, Date.now());
     }
   }
   return cloudSaved;
@@ -528,6 +580,8 @@ async function invalidateProviderConnection(
       if (!cur.github && !cur.vercel) uidTokens.delete(opts.uid);
       persistUidTokensToDisk();
     }
+    cloudSyncStatus.delete(`${opts.uid}:${provider}`);
+    lastFirestoreSyncAt.delete(`${opts.uid}:${provider}`);
     const idToken = opts.fbIdToken || (await resolveFirebaseIdTokenForUid(opts.uid));
     if (idToken) {
       await deleteSealedProviderRecordFromFirestoreRest(opts.uid, provider, idToken);
@@ -543,6 +597,7 @@ async function hydrateProviderSessionFromFirestore(
   uid?: string,
   explicitIdToken?: string | null,
   syncBackMissingOrNewer = false,
+  providersToSync: OAuthProviderId[] = ['github', 'vercel'],
 ): Promise<{ session: ProviderSessionRecord; backfilled: boolean }> {
   ensureUidTokensDiskLoaded();
   if (!uid) return { session, backfilled: false };
@@ -551,10 +606,10 @@ async function hydrateProviderSessionFromFirestore(
   if (!idToken) return { session, backfilled: false };
 
   let backfilled = false;
-  const providers: OAuthProviderId[] = ['github', 'vercel'];
 
   await Promise.all(
-    providers.map(async (provider) => {
+    providersToSync.map(async (provider) => {
+      const syncKey = `${uid}:${provider}`;
       const localStored = session[provider];
       const sealed = await loadSealedProviderRecordFromFirestoreRest(uid, provider, idToken);
       if (!sealed) {
@@ -563,16 +618,20 @@ async function hydrateProviderSessionFromFirestore(
           const ok = await saveSealedProviderRecordToFirestoreRest(
             uid,
             provider,
-            sealAesJson(localStored),
+            compactAndSealToken(localStored),
             idToken,
           );
+          cloudSyncStatus.set(syncKey, ok);
           if (ok) {
+            lastFirestoreSyncAt.set(syncKey, Date.now());
             const curUidMap = uidTokens.get(uid) ?? {};
             curUidMap[provider] = localStored;
             uidTokens.set(uid, curUidMap);
             persistUidTokensToDisk();
             backfilled = true;
           }
+        } else {
+          cloudSyncStatus.set(syncKey, false);
         }
         return;
       }
@@ -583,27 +642,41 @@ async function hydrateProviderSessionFromFirestore(
         return;
       }
 
-      const localConnectedAt = localStored?.account?.connectedAt ?? 0;
-      const fsConnectedAt = fsStored.account?.connectedAt ?? 0;
+      const localTs = tokenFreshnessTimestamp(localStored);
+      const fsTs = tokenFreshnessTimestamp(fsStored);
 
-      if (localStored && (localStored.accessToken || localStored.installationId) && localConnectedAt > fsConnectedAt) {
-        // Local cookie/session is newer than Firestore -> upgrade Firestore
+      if (localStored && (localStored.accessToken || localStored.installationId) && localTs > fsTs) {
+        // Local session has a strictly newer connection or refreshed token -> upgrade Firestore
         if (syncBackMissingOrNewer || decoded.usedLegacyKey) {
-          await saveSealedProviderRecordToFirestoreRest(uid, provider, sealAesJson(localStored), idToken);
-          backfilled = true;
+          const ok = await saveSealedProviderRecordToFirestoreRest(
+            uid,
+            provider,
+            compactAndSealToken(localStored),
+            idToken,
+          );
+          cloudSyncStatus.set(syncKey, ok);
+          if (ok) {
+            lastFirestoreSyncAt.set(syncKey, Date.now());
+            backfilled = true;
+          }
         }
         return;
       }
 
-      session[provider] = fsStored;
-      const curUidMap = uidTokens.get(uid) ?? {};
-      curUidMap[provider] = fsStored;
-      uidTokens.set(uid, curUidMap);
-      persistUidTokensToDisk();
+      // Firestore has an equal or newer token (e.g., refreshed/reconnected in another serverless container)
+      if (!localStored || fsTs > localTs || fsStored.accessToken !== localStored.accessToken) {
+        session[provider] = fsStored;
+        const curUidMap = uidTokens.get(uid) ?? {};
+        curUidMap[provider] = fsStored;
+        uidTokens.set(uid, curUidMap);
+        persistUidTokensToDisk();
+      }
+      cloudSyncStatus.set(syncKey, true);
+      lastFirestoreSyncAt.set(syncKey, Date.now());
 
       // Re-seal legacy key records with the unified primary secret
       if (decoded.usedLegacyKey) {
-        await saveSealedProviderRecordToFirestoreRest(uid, provider, sealAesJson(fsStored), idToken);
+        await saveSealedProviderRecordToFirestoreRest(uid, provider, compactAndSealToken(fsStored), idToken);
       }
     }),
   );
@@ -644,10 +717,13 @@ function buildConnectionsStatusPayload(
   const buildStatus = (provider: OAuthProviderId): ProviderOAuthStatus => {
     const cfg = getProviderConfig(provider);
     const stored = provider === 'github' ? session.github : session.vercel;
+    const connected = Boolean(stored?.accessToken || stored?.installationId);
+    const cloudSynced = uid && connected ? (cloudSyncStatus.get(`${uid}:${provider}`) ?? false) : undefined;
     return {
       provider,
       configured: cfg.authMode === 'token' ? true : Boolean(cfg.clientId),
-      connected: Boolean(stored?.accessToken || stored?.installationId),
+      connected,
+      ...(typeof cloudSynced === 'boolean' ? { cloudSynced } : {}),
       callbackUrl: getProviderRedirectUri(provider, req),
       pkceSupported: cfg.authMode === 'pkce',
       authMode: cfg.authMode,
@@ -662,6 +738,19 @@ function buildConnectionsStatusPayload(
     clientSessionId,
     lastError: getLastProviderError({ uid, clientSessionId }),
   };
+}
+
+export async function syncProviderCookiesToCloud(
+  req: Request,
+  uid: string,
+  fbIdToken?: string | null,
+): Promise<boolean> {
+  if (!uid) return false;
+  const csId = resolveOrIssueClientSessionId(req);
+  const base = readProviderSession(req, uid, csId);
+  if (!base.github && !base.vercel) return false;
+  const { backfilled } = await hydrateProviderSessionFromFirestore(base, uid, fbIdToken, true);
+  return backfilled;
 }
 
 export function getProviderConnectionsStatus(
@@ -867,95 +956,84 @@ export function getConnectedProviderToken(
   return null;
 }
 
+async function pullLatestFromFirestoreForProvider(
+  provider: OAuthProviderId,
+  uid?: string,
+  fbIdToken?: string | null,
+): Promise<StoredProviderToken | null> {
+  if (!uid) return null;
+  const idToken = fbIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  if (!idToken) return null;
+  const sealed = await loadSealedProviderRecordFromFirestoreRest(uid, provider, idToken);
+  if (!sealed) return null;
+  const decoded = unsealAesJson<StoredProviderToken>(sealed);
+  const fsStored = decoded?.data;
+  if (!fsStored || (!fsStored.accessToken && !fsStored.installationId) || !fsStored.account?.username) {
+    return null;
+  }
+  const curUidMap = uidTokens.get(uid) ?? {};
+  curUidMap[provider] = fsStored;
+  uidTokens.set(uid, curUidMap);
+  persistUidTokensToDisk();
+  cloudSyncStatus.set(`${uid}:${provider}`, true);
+  lastFirestoreSyncAt.set(`${uid}:${provider}`, Date.now());
+  return fsStored;
+}
+
+function withSingleFlightRefresh(
+  provider: OAuthProviderId,
+  persistCtx: { uid?: string; clientSessionId?: string } | undefined,
+  fn: () => Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }>,
+): Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }> {
+  const owner = persistCtx?.uid || persistCtx?.clientSessionId || 'anon';
+  const lockKey = `${owner}:${provider}`;
+  const inFlight = refreshLocks.get(lockKey);
+  if (inFlight) return inFlight;
+
+  const p = fn().finally(() => {
+    refreshLocks.delete(lockKey);
+  });
+  refreshLocks.set(lockKey, p);
+  return p;
+}
+
 async function refreshGitHubTokenIfNeeded(
   stored: StoredProviderToken,
   persistCtx?: { uid?: string; fbIdToken?: string | null; clientSessionId?: string },
+  forceRefresh = false,
 ): Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }> {
-  const isNearExpiry =
-    typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt - 90_000;
-  if (stored.accessToken && !isNearExpiry) {
+  const nearExpiry = isTokenNearExpiry(stored);
+  if (stored.accessToken && !nearExpiry && !forceRefresh) {
     return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
   }
-  const isAlreadyExpired =
-    typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt;
 
-  const cfg = getProviderConfig('github');
-  if (stored.refreshToken && cfg.clientId) {
-    try {
-      const body = new URLSearchParams({
-        client_id: cfg.clientId,
-        grant_type: 'refresh_token',
-        refresh_token: stored.refreshToken,
-        ...(cfg.clientSecret ? { client_secret: cfg.clientSecret } : {}),
-      });
-      const res = await fetch('https://github.com/login/oauth/access_token', {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body,
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error?: string;
-      };
-      if (res.ok && json.access_token) {
-        stored.accessToken = json.access_token;
-        if (json.refresh_token) stored.refreshToken = json.refresh_token;
-        if (typeof json.expires_in === 'number') {
-          stored.expiresAt = Date.now() + json.expires_in * 1000;
-        }
-        stored.verifiedAt = Date.now();
-        await persistProviderTokenToStores('github', stored, persistCtx);
-        return { token: json.access_token, refreshed: true, expiredWithoutRefresh: false };
+  return withSingleFlightRefresh('github', persistCtx, async () => {
+    // Re-check Firestore first in case another serverless instance already rotated this single-use refresh_token
+    if (persistCtx?.uid) {
+      const fsLatest = await pullLatestFromFirestoreForProvider('github', persistCtx.uid, persistCtx.fbIdToken);
+      if (
+        fsLatest?.accessToken &&
+        fsLatest.accessToken !== stored.accessToken &&
+        (!isTokenNearExpiry(fsLatest) || fsLatest.refreshToken !== stored.refreshToken)
+      ) {
+        Object.assign(stored, fsLatest);
+        return { token: fsLatest.accessToken, refreshed: true, expiredWithoutRefresh: false };
       }
-      if (json.error && /bad_refresh_token|expired|invalid/i.test(json.error)) {
-        return { token: '', refreshed: false, expiredWithoutRefresh: true };
-      }
-    } catch {
-      // Transient failure
     }
-  }
 
-  if (isAlreadyExpired && !stored.refreshToken) {
-    return { token: '', refreshed: false, expiredWithoutRefresh: true };
-  }
-  return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
-}
+    const isAlreadyExpired =
+      typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt;
+    const cfg = getProviderConfig('github');
 
-async function refreshVercelTokenIfNeeded(
-  stored: StoredProviderToken,
-  persistCtx?: { uid?: string; fbIdToken?: string | null; clientSessionId?: string },
-): Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }> {
-  const isNearExpiry =
-    typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt - 90_000;
-  if (stored.accessToken && !isNearExpiry) {
-    return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
-  }
-  const isAlreadyExpired =
-    typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt;
-
-  const clientId = (process.env['VERCEL_CLIENT_ID'] || '').trim();
-  const clientSecret = (process.env['VERCEL_CLIENT_SECRET'] || '').trim();
-
-  // 1) Standard OAuth PKCE / Integration refresh_token grant
-  if (stored.refreshToken && clientId) {
-    const endpoints = [
-      'https://api.vercel.com/v2/oauth/access_token',
-      'https://api.vercel.com/login/oauth/token',
-    ];
-    for (const tokenEndpoint of endpoints) {
+    if (stored.refreshToken && cfg.clientId) {
       try {
         const body = new URLSearchParams({
+          client_id: cfg.clientId,
           grant_type: 'refresh_token',
-          client_id: clientId,
           refresh_token: stored.refreshToken,
-          ...(clientSecret ? { client_secret: clientSecret } : {}),
+          ...(cfg.clientSecret ? { client_secret: cfg.clientSecret } : {}),
         });
-        const res = await fetch(tokenEndpoint, {
+        const res = await fetch('https://github.com/login/oauth/access_token', {
           method: 'POST',
           headers: {
             Accept: 'application/json',
@@ -976,69 +1054,173 @@ async function refreshVercelTokenIfNeeded(
             stored.expiresAt = Date.now() + json.expires_in * 1000;
           }
           stored.verifiedAt = Date.now();
+          stored.updatedAt = Date.now();
+          await persistProviderTokenToStores('github', stored, persistCtx);
+          return { token: json.access_token, refreshed: true, expiredWithoutRefresh: false };
+        }
+        if (json.error && /bad_refresh_token|expired|invalid/i.test(json.error)) {
+          // Concurrent rotation fallback: check Firestore again after failure
+          if (persistCtx?.uid) {
+            const fsRetry = await pullLatestFromFirestoreForProvider('github', persistCtx.uid, persistCtx.fbIdToken);
+            if (fsRetry?.accessToken && fsRetry.accessToken !== stored.accessToken) {
+              Object.assign(stored, fsRetry);
+              return { token: fsRetry.accessToken, refreshed: true, expiredWithoutRefresh: false };
+            }
+          }
+          if (stored.accessToken && !isAlreadyExpired) {
+            const check = await verifyLiveProviderToken('github', stored.accessToken);
+            if (check !== 'unauthorized') {
+              return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
+            }
+          }
+          return { token: '', refreshed: false, expiredWithoutRefresh: true };
+        }
+      } catch {
+        // Transient network failure — keep existing token unless verified unauthorized
+      }
+    }
+
+    if (isAlreadyExpired && !stored.refreshToken) {
+      return { token: '', refreshed: false, expiredWithoutRefresh: true };
+    }
+    return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
+  });
+}
+
+async function refreshVercelTokenIfNeeded(
+  stored: StoredProviderToken,
+  persistCtx?: { uid?: string; fbIdToken?: string | null; clientSessionId?: string },
+  forceRefresh = false,
+): Promise<{ token: string; refreshed: boolean; expiredWithoutRefresh: boolean }> {
+  const nearExpiry = isTokenNearExpiry(stored);
+  if (stored.accessToken && !nearExpiry && !forceRefresh) {
+    return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
+  }
+
+  return withSingleFlightRefresh('vercel', persistCtx, async () => {
+    if (persistCtx?.uid) {
+      const fsLatest = await pullLatestFromFirestoreForProvider('vercel', persistCtx.uid, persistCtx.fbIdToken);
+      if (
+        fsLatest?.accessToken &&
+        fsLatest.accessToken !== stored.accessToken &&
+        (!isTokenNearExpiry(fsLatest) || fsLatest.refreshToken !== stored.refreshToken)
+      ) {
+        Object.assign(stored, fsLatest);
+        return { token: fsLatest.accessToken, refreshed: true, expiredWithoutRefresh: false };
+      }
+    }
+
+    const isAlreadyExpired =
+      typeof stored.expiresAt === 'number' && Date.now() >= stored.expiresAt;
+
+    const clientId = (process.env['VERCEL_CLIENT_ID'] || '').trim();
+    const clientSecret = (process.env['VERCEL_CLIENT_SECRET'] || '').trim();
+
+    // 1) Standard OAuth PKCE / Integration refresh_token grant
+    if (stored.refreshToken && clientId) {
+      const endpoints = [
+        'https://api.vercel.com/v2/oauth/access_token',
+        'https://api.vercel.com/login/oauth/token',
+      ];
+      for (const tokenEndpoint of endpoints) {
+        try {
+          const body = new URLSearchParams({
+            grant_type: 'refresh_token',
+            client_id: clientId,
+            refresh_token: stored.refreshToken,
+            ...(clientSecret ? { client_secret: clientSecret } : {}),
+          });
+          const res = await fetch(tokenEndpoint, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body,
+          });
+          const json = (await res.json().catch(() => ({}))) as {
+            access_token?: string;
+            refresh_token?: string;
+            expires_in?: number;
+            error?: string;
+          };
+          if (res.ok && json.access_token) {
+            stored.accessToken = json.access_token;
+            if (json.refresh_token) stored.refreshToken = json.refresh_token;
+            if (typeof json.expires_in === 'number') {
+              stored.expiresAt = Date.now() + json.expires_in * 1000;
+            }
+            stored.verifiedAt = Date.now();
+            stored.updatedAt = Date.now();
+            await persistProviderTokenToStores('vercel', stored, persistCtx);
+            return { token: json.access_token, refreshed: true, expiredWithoutRefresh: false };
+          }
+        } catch {
+          // Try next endpoint or installationId
+        }
+      }
+      if (persistCtx?.uid) {
+        const fsRetry = await pullLatestFromFirestoreForProvider('vercel', persistCtx.uid, persistCtx.fbIdToken);
+        if (fsRetry?.accessToken && fsRetry.accessToken !== stored.accessToken) {
+          Object.assign(stored, fsRetry);
+          return { token: fsRetry.accessToken, refreshed: true, expiredWithoutRefresh: false };
+        }
+      }
+    }
+
+    // 2) Vercel Integration client_credentials grant via installationId
+    if (stored.installationId && clientId && clientSecret) {
+      try {
+        const basic = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
+        const body = new URLSearchParams({
+          grant_type: 'client_credentials',
+          installation_id: stored.installationId,
+        });
+        const res = await fetch('https://api.vercel.com/v2/oauth/access_token', {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${basic}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body,
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          access_token?: string;
+          expires_in?: number;
+        };
+        if (res.ok && json.access_token) {
+          stored.accessToken = json.access_token;
+          if (typeof json.expires_in === 'number') {
+            stored.expiresAt = Date.now() + json.expires_in * 1000;
+          }
+          stored.verifiedAt = Date.now();
+          stored.updatedAt = Date.now();
           await persistProviderTokenToStores('vercel', stored, persistCtx);
           return { token: json.access_token, refreshed: true, expiredWithoutRefresh: false };
         }
       } catch {
-        // Try next endpoint or installationId
+        // Transient failure
       }
     }
-  }
 
-  // 2) Vercel Integration client_credentials grant via installationId
-  if (stored.installationId && clientId && clientSecret) {
-    try {
-      const basic = Buffer.from(`${clientId}:${clientSecret}`, 'utf8').toString('base64');
-      const body = new URLSearchParams({
-        grant_type: 'client_credentials',
-        installation_id: stored.installationId,
-      });
-      const res = await fetch('https://api.vercel.com/v2/oauth/access_token', {
-        method: 'POST',
-        headers: {
-          Authorization: `Basic ${basic}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body,
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        access_token?: string;
-        expires_in?: number;
-      };
-      if (res.ok && json.access_token) {
-        stored.accessToken = json.access_token;
-        if (typeof json.expires_in === 'number') {
-          stored.expiresAt = Date.now() + json.expires_in * 1000;
-        }
-        stored.verifiedAt = Date.now();
-        await persistProviderTokenToStores('vercel', stored, persistCtx);
-        return { token: json.access_token, refreshed: true, expiredWithoutRefresh: false };
-      }
-    } catch {
-      // Transient failure
+    if (isAlreadyExpired && !stored.installationId && !stored.refreshToken) {
+      return { token: '', refreshed: false, expiredWithoutRefresh: true };
     }
-  }
-
-  if (isAlreadyExpired && !stored.installationId && !stored.refreshToken) {
-    return { token: '', refreshed: false, expiredWithoutRefresh: true };
-  }
-  return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
+    return { token: stored.accessToken, refreshed: false, expiredWithoutRefresh: false };
+  });
 }
 
-export async function invalidateProviderTokenIfUnauthorized(
+async function resolveStoredProviderEntry(
   provider: OAuthProviderId,
-  opts: { req?: Request; uid?: string; fbIdToken?: string | null; clientSessionId?: string; reason?: string },
-): Promise<void> {
-  await invalidateProviderConnection(provider, opts);
-}
-
-export async function getConnectedVercelCredentialsAsync(opts: {
-  req?: Request;
-  uid?: string;
-  fbIdToken?: string | null;
-  clientSessionId?: string;
-}): Promise<{ accessToken: string; teamId?: string; installationId?: string } | null> {
+  opts: {
+    req?: Request;
+    uid?: string;
+    fbIdToken?: string | null;
+    clientSessionId?: string;
+    forceCloudSync?: boolean;
+  },
+): Promise<{ stored: StoredProviderToken | undefined; csId: string | null }> {
   ensureUidTokensDiskLoaded();
   const csId =
     verifyClientSessionId(opts.clientSessionId) ??
@@ -1051,37 +1233,242 @@ export async function getConnectedVercelCredentialsAsync(opts: {
       : null);
 
   let stored: StoredProviderToken | undefined;
+  const candidates: Array<StoredProviderToken | undefined> = [];
   if (opts.req) {
-    stored = readProviderSession(opts.req, opts.uid, csId ?? undefined).vercel;
+    const cookieRec = readProviderSession(opts.req, opts.uid, csId ?? undefined)[provider];
+    candidates.push(cookieRec);
   }
-  if (!stored && csId) {
-    stored = clientSessionTokens.get(csId)?.vercel;
+  if (csId) {
+    candidates.push(clientSessionTokens.get(csId)?.[provider]);
   }
-  if (!stored && opts.uid) {
-    stored = uidTokens.get(opts.uid)?.vercel;
+  if (opts.uid) {
+    candidates.push(uidTokens.get(opts.uid)?.[provider]);
   }
-  if (!stored && opts.uid) {
-    const { session: hydrated } = await hydrateProviderSessionFromFirestore(
-      { expiresAt: Date.now() + SESSION_TTL_MS },
-      opts.uid,
-      opts.fbIdToken,
-      false,
-    );
-    stored = hydrated.vercel;
+  for (const cand of candidates) {
+    if (cand && (!stored || tokenFreshnessTimestamp(cand) > tokenFreshnessTimestamp(stored))) {
+      stored = cand;
+    }
   }
+
+  if (opts.uid) {
+    const syncKey = `${opts.uid}:${provider}`;
+    const lastSync = lastFirestoreSyncAt.get(syncKey) ?? 0;
+    const syncStale = Date.now() - lastSync > FIRESTORE_RECONCILE_TTL_MS;
+    if (!stored || opts.forceCloudSync || syncStale || isTokenNearExpiry(stored)) {
+      const seedSession: ProviderSessionRecord = {
+        ...(stored ? { [provider]: stored } : {}),
+        expiresAt: Date.now() + SESSION_TTL_MS,
+      };
+      const { session: hydrated } = await hydrateProviderSessionFromFirestore(
+        seedSession,
+        opts.uid,
+        opts.fbIdToken,
+        Boolean(opts.req && opts.fbIdToken),
+        [provider],
+      );
+      if (hydrated[provider]) {
+        stored = hydrated[provider];
+      }
+    }
+  }
+
+  return { stored, csId };
+}
+
+/**
+ * Safely recover or validate a provider token after an API failure.
+ * NEVER wipes Firestore/session unless Firestore reconciliation + refresh BOTH fail AND
+ * the provider's live user endpoint explicitly returns HTTP 401.
+ * HTTP 403 / 404 / 422 / 429 / 5xx errors never disconnect the user's account.
+ */
+export async function recoverOrValidateProviderToken(
+  provider: OAuthProviderId,
+  opts: {
+    req?: Request;
+    uid?: string;
+    fbIdToken?: string | null;
+    clientSessionId?: string;
+    failedToken?: string;
+    httpStatus?: number;
+    reason?: string;
+  },
+): Promise<{
+  valid: boolean;
+  recovered: boolean;
+  token: string | null;
+  teamId?: string;
+  invalidated: boolean;
+  reason?: string;
+}> {
+  // Non-401 HTTP errors (403 SAML/scope, 404 repo not found, 422 validation, 429 rate limit, 5xx)
+  // mean the request failed for resource/permission reasons — NOT token revocation.
+  if (typeof opts.httpStatus === 'number' && opts.httpStatus !== 401 && opts.httpStatus !== 403) {
+    const current = await getConnectedProviderTokenAsync(provider, opts).catch(() => null);
+    return {
+      valid: Boolean(current),
+      recovered: false,
+      token: current,
+      invalidated: false,
+      reason: opts.reason,
+    };
+  }
+
+  // Force-reconcile from Firestore to pick up any token refreshed or reconnected in another serverless container
+  const { stored, csId } = await resolveStoredProviderEntry(provider, {
+    ...opts,
+    forceCloudSync: true,
+  });
+
+  if (!stored || (!stored.accessToken && !stored.installationId)) {
+    return { valid: false, recovered: false, token: null, invalidated: false, reason: opts.reason };
+  }
+
+  const persistCtx = {
+    uid: opts.uid,
+    fbIdToken: opts.fbIdToken,
+    clientSessionId: csId ?? undefined,
+  };
+
+  // If Firestore already held a newer/different token than the failed one, verify & return it
+  if (opts.failedToken && stored.accessToken && stored.accessToken !== opts.failedToken) {
+    const check = await verifyLiveProviderToken(provider, stored.accessToken);
+    if (check !== 'unauthorized') {
+      clearLastProviderError(provider, { uid: opts.uid, clientSessionId: csId ?? undefined });
+      return {
+        valid: true,
+        recovered: true,
+        token: stored.accessToken,
+        ...(stored.teamId ? { teamId: stored.teamId } : {}),
+        invalidated: false,
+      };
+    }
+  }
+
+  // If HTTP status was 403, confirm via live /user endpoint before deciding anything
+  if (opts.httpStatus === 403 && stored.accessToken) {
+    const check403 = await verifyLiveProviderToken(provider, stored.accessToken);
+    if (check403 !== 'unauthorized') {
+      return {
+        valid: true,
+        recovered: false,
+        token: stored.accessToken,
+        ...(stored.teamId ? { teamId: stored.teamId } : {}),
+        invalidated: false,
+        reason: opts.reason,
+      };
+    }
+  }
+
+  // Attempt forced refresh if refreshToken or installationId exists
+  if (stored.refreshToken || stored.installationId) {
+    const refreshed =
+      provider === 'github'
+        ? await refreshGitHubTokenIfNeeded(stored, persistCtx, true)
+        : await refreshVercelTokenIfNeeded(stored, persistCtx, true);
+    if (refreshed.token && refreshed.token !== opts.failedToken) {
+      const checkRefreshed = await verifyLiveProviderToken(provider, refreshed.token);
+      if (checkRefreshed !== 'unauthorized') {
+        clearLastProviderError(provider, { uid: opts.uid, clientSessionId: csId ?? undefined });
+        return {
+          valid: true,
+          recovered: true,
+          token: refreshed.token,
+          ...(stored.teamId ? { teamId: stored.teamId } : {}),
+          invalidated: false,
+        };
+      }
+    }
+  }
+
+  // Last check against provider /user before ever considering invalidation
+  if (stored.accessToken) {
+    const finalCheck = await verifyLiveProviderToken(provider, stored.accessToken);
+    if (finalCheck === 'valid') {
+      stored.verifiedAt = Date.now();
+      return {
+        valid: true,
+        recovered: false,
+        token: stored.accessToken,
+        ...(stored.teamId ? { teamId: stored.teamId } : {}),
+        invalidated: false,
+        reason: opts.reason,
+      };
+    }
+    if (finalCheck === 'error') {
+      // Transient API / rate limit / network issue — NEVER wipe the user's connection!
+      return {
+        valid: true,
+        recovered: false,
+        token: stored.accessToken,
+        ...(stored.teamId ? { teamId: stored.teamId } : {}),
+        invalidated: false,
+        reason: opts.reason,
+      };
+    }
+  }
+
+  // Confirmed HTTP 401 with no valid refreshed or newer Firestore token -> genuine revocation/expiry
+  await invalidateProviderConnection(provider, {
+    uid: opts.uid,
+    fbIdToken: opts.fbIdToken,
+    clientSessionId: csId ?? undefined,
+    reason: opts.reason || `${provider} token was revoked or expired (HTTP 401). Please reconnect in Cortex MCP Hub.`,
+  });
+  return {
+    valid: false,
+    recovered: false,
+    token: null,
+    invalidated: true,
+    reason: opts.reason,
+  };
+}
+
+export async function invalidateProviderTokenIfUnauthorized(
+  provider: OAuthProviderId,
+  opts: {
+    req?: Request;
+    uid?: string;
+    fbIdToken?: string | null;
+    clientSessionId?: string;
+    failedToken?: string;
+    httpStatus?: number;
+    reason?: string;
+  },
+): Promise<{ invalidated: boolean; recoveredToken: string | null }> {
+  const res = await recoverOrValidateProviderToken(provider, opts);
+  return {
+    invalidated: res.invalidated,
+    recoveredToken: res.recovered ? res.token : null,
+  };
+}
+
+export async function getConnectedVercelCredentialsAsync(opts: {
+  req?: Request;
+  uid?: string;
+  fbIdToken?: string | null;
+  clientSessionId?: string;
+  forceCloudSync?: boolean;
+  forceRefresh?: boolean;
+}): Promise<{ accessToken: string; teamId?: string; installationId?: string } | null> {
+  const { stored, csId } = await resolveStoredProviderEntry('vercel', opts);
 
   if (!stored || (!stored.accessToken && !stored.installationId)) {
     return null;
   }
 
-  const refreshed = await refreshVercelTokenIfNeeded(stored, {
-    uid: opts.uid,
-    fbIdToken: opts.fbIdToken,
-    clientSessionId: csId ?? undefined,
-  });
+  const refreshed = await refreshVercelTokenIfNeeded(
+    stored,
+    {
+      uid: opts.uid,
+      fbIdToken: opts.fbIdToken,
+      clientSessionId: csId ?? undefined,
+    },
+    Boolean(opts.forceRefresh),
+  );
   if (!refreshed.token) {
     if (refreshed.expiredWithoutRefresh) {
-      await invalidateProviderConnection('vercel', {
+      await recoverOrValidateProviderToken('vercel', {
+        req: opts.req,
         uid: opts.uid,
         fbIdToken: opts.fbIdToken,
         clientSessionId: csId ?? undefined,
@@ -1100,59 +1487,41 @@ export async function getConnectedVercelCredentialsAsync(opts: {
 
 export async function getConnectedProviderTokenAsync(
   provider: OAuthProviderId,
-  opts: { req?: Request; uid?: string; fbIdToken?: string | null; clientSessionId?: string },
+  opts: {
+    req?: Request;
+    uid?: string;
+    fbIdToken?: string | null;
+    clientSessionId?: string;
+    forceCloudSync?: boolean;
+    forceRefresh?: boolean;
+  },
 ): Promise<string | null> {
-  ensureUidTokensDiskLoaded();
   if (provider === 'vercel') {
     const creds = await getConnectedVercelCredentialsAsync(opts);
     return creds?.accessToken ?? null;
   }
 
-  const csId =
-    verifyClientSessionId(opts.clientSessionId) ??
-    (opts.req
-      ? verifyClientSessionId(
-          Array.isArray(opts.req.headers[PROVIDER_CLIENT_HEADER])
-            ? opts.req.headers[PROVIDER_CLIENT_HEADER][0]
-            : opts.req.headers[PROVIDER_CLIENT_HEADER],
-        )
-      : null);
-
-  let stored: StoredProviderToken | undefined;
-  if (opts.req) {
-    stored = readProviderSession(opts.req, opts.uid, csId ?? undefined).github;
-  }
-  if (!stored && csId) {
-    stored = clientSessionTokens.get(csId)?.github;
-  }
-  if (!stored && opts.uid) {
-    stored = uidTokens.get(opts.uid)?.github;
-  }
-  if (!stored && opts.uid) {
-    const { session: hydrated } = await hydrateProviderSessionFromFirestore(
-      { expiresAt: Date.now() + SESSION_TTL_MS },
-      opts.uid,
-      opts.fbIdToken,
-      false,
-    );
-    stored = hydrated.github;
-  }
-
+  const { stored, csId } = await resolveStoredProviderEntry('github', opts);
   if (!stored || !stored.accessToken) return null;
 
-  const refreshed = await refreshGitHubTokenIfNeeded(stored, {
-    uid: opts.uid,
-    fbIdToken: opts.fbIdToken,
-    clientSessionId: csId ?? undefined,
-  });
+  const refreshed = await refreshGitHubTokenIfNeeded(
+    stored,
+    {
+      uid: opts.uid,
+      fbIdToken: opts.fbIdToken,
+      clientSessionId: csId ?? undefined,
+    },
+    Boolean(opts.forceRefresh),
+  );
   if (!refreshed.token && refreshed.expiredWithoutRefresh) {
-    await invalidateProviderConnection('github', {
+    const recovery = await recoverOrValidateProviderToken('github', {
+      req: opts.req,
       uid: opts.uid,
       fbIdToken: opts.fbIdToken,
       clientSessionId: csId ?? undefined,
       reason: 'GitHub OAuth token expired. Reconnect GitHub in Cortex MCP Hub.',
     });
-    return null;
+    return recovery.token;
   }
   return refreshed.token || null;
 }
@@ -1628,15 +1997,17 @@ export async function handleProviderOAuthCallback(
       }
     }
 
+    const now = Date.now();
     const stored: StoredProviderToken = {
       accessToken: tokenData.access_token,
       ...(tokenData.refresh_token ? { refreshToken: tokenData.refresh_token } : {}),
       ...(typeof tokenData.expires_in === 'number'
-        ? { expiresAt: Date.now() + tokenData.expires_in * 1000 }
+        ? { expiresAt: now + tokenData.expires_in * 1000 }
         : {}),
       ...(discoveredTeamId ? { teamId: discoveredTeamId } : {}),
       ...(discoveredInstallationId ? { installationId: discoveredInstallationId } : {}),
-      verifiedAt: Date.now(),
+      verifiedAt: now,
+      updatedAt: now,
       account,
     };
 
@@ -1786,10 +2157,12 @@ export async function connectVercelWithTokenAsync(
     discoveredTeamId = teamInfo.defaultTeamId || teamInfo.teams[0]?.id;
   }
 
+  const now = Date.now();
   const stored: StoredProviderToken = {
     accessToken: cleanToken,
     ...(discoveredTeamId ? { teamId: discoveredTeamId } : {}),
-    verifiedAt: Date.now(),
+    verifiedAt: now,
+    updatedAt: now,
     account,
   };
 
@@ -1961,12 +2334,14 @@ export async function deployAppToVercelReal(
 
   if (!attempt.res.ok || !attempt.data.url) {
     const rawMessage = attempt.data.error?.message || `Vercel API deployment failed (${attempt.res.status})`;
-    if (/not authorized|scope|forbidden/i.test(rawMessage) || attempt.res.status === 403) {
-      throw new Error(
-        `${rawMessage} — Check that your Vercel token has Full Account scope (or includes this team/project), then reconnect Vercel.`,
+    if (attempt.res.status === 403 || /scope|forbidden/i.test(rawMessage)) {
+      throw createStatusError(
+        `${rawMessage} — Check that your Vercel token has Full Account scope (or includes this team/project).`,
+        attempt.res.status || 403,
+        'vercel',
       );
     }
-    throw new Error(rawMessage);
+    throw createStatusError(rawMessage, attempt.res.status || 400, 'vercel');
   }
 
   const deploymentUrl = attempt.data.url.startsWith('http')
@@ -2000,9 +2375,13 @@ export async function pushAppToGithubReal(
   };
 
   const userRes = await fetch('https://api.github.com/user', { headers: ghHeaders });
-  const userJson = (await userRes.json()) as { login?: string; message?: string };
+  const userJson = (await userRes.json().catch(() => ({}))) as { login?: string; message?: string };
   if (!userRes.ok || !userJson.login) {
-    throw new Error(userJson.message || 'Unable to verify GitHub user account');
+    throw createStatusError(
+      userJson.message || `Unable to verify GitHub user account (${userRes.status})`,
+      userRes.status || 401,
+      'github',
+    );
   }
   const owner = userJson.login;
 
@@ -2042,7 +2421,11 @@ export async function pushAppToGithubReal(
     }
   } else {
     const errJson = (await createRes.json().catch(() => ({}))) as { message?: string };
-    throw new Error(errJson.message || `GitHub repository creation failed (${createRes.status})`);
+    throw createStatusError(
+      errJson.message || `GitHub repository creation failed (${createRes.status})`,
+      createRes.status,
+      'github',
+    );
   }
 
   const resolvedRepo = repoInfo as GithubRepoInfo | null;

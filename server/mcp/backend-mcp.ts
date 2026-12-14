@@ -662,9 +662,10 @@ export function mintMcpBearerToken(
 ): { token: string; meta: McpTokenMeta } {
   const tokenId = `tok_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const now = Date.now();
-  const cleanFbRef = typeof fbRefreshToken === 'string' ? fbRefreshToken.trim() : '';
-  if (cleanFbRef) {
-    rememberUserFirebaseTokens(user.uid, { refreshToken: cleanFbRef });
+  const explicitFbRef = typeof fbRefreshToken === 'string' ? fbRefreshToken.trim() : '';
+  const cleanFbRef = explicitFbRef || getCachedRefreshTokenForUid(user.uid) || '';
+  if (explicitFbRef) {
+    rememberUserFirebaseTokens(user.uid, { refreshToken: explicitFbRef });
   }
   const sealedFbRef = cleanFbRef
     ? sealFirebaseRefreshToken(cleanFbRef, getSigningSecret())
@@ -1390,6 +1391,9 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     case 'tools/call': {
       const toolName = String(params.name ?? '');
       const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
+      if (tokenPayload.fbRefreshToken) {
+        rememberUserFirebaseTokens(tokenPayload.uid, { refreshToken: tokenPayload.fbRefreshToken });
+      }
       const fbIdToken = await resolveFirebaseIdTokenForUid(
         tokenPayload.uid,
         tokenPayload.fbRefreshToken,
