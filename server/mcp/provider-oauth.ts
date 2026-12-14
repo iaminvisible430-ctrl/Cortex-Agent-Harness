@@ -1149,6 +1149,32 @@ export async function handleProviderOAuthCallback(
       account,
     };
 
+    if (!pending.uid) {
+      throw new Error('Sign in to your Cortex account before connecting a provider. Account-bound provider access requires durable storage.');
+    }
+
+    rememberUserFirebaseTokens(pending.uid, {
+      ...(pending.fbIdToken ? { idToken: pending.fbIdToken } : {}),
+      ...(pending.fbRefreshToken ? { refreshToken: pending.fbRefreshToken } : {}),
+    });
+    const fbIdToken =
+      (await resolveFirebaseIdTokenForUid(pending.uid, pending.fbRefreshToken)) || pending.fbIdToken || null;
+    if (!fbIdToken) {
+      throw new Error('Firebase session could not be renewed. Sign in to Cortex again, then retry provider connection.');
+    }
+
+    const persisted = await saveSealedProviderRecordToFirestoreRest(
+      pending.uid,
+      provider,
+      sealAesJson(stored),
+      fbIdToken,
+    );
+    if (!persisted) {
+      throw new Error(
+        'Provider authorization succeeded, but Cortex could not save the connection to Firestore. Check Firebase configuration, account verification, and Firestore rules; no connected state was reported.',
+      );
+    }
+
     const existing = readProviderSession(req, pending.uid, pending.clientSessionId);
     const updated: ProviderSessionRecord = {
       ...existing,
@@ -1163,26 +1189,9 @@ export async function handleProviderOAuthCallback(
       clientSessionTokens.set(pending.clientSessionId, curCs);
     }
 
-    if (pending.uid) {
-      rememberUserFirebaseTokens(pending.uid, {
-        ...(pending.fbIdToken ? { idToken: pending.fbIdToken } : {}),
-        ...(pending.fbRefreshToken ? { refreshToken: pending.fbRefreshToken } : {}),
-      });
-      const curUidMap = uidTokens.get(pending.uid) ?? {};
-      curUidMap[provider] = stored;
-      uidTokens.set(pending.uid, curUidMap);
-
-      const fbIdToken =
-        (await resolveFirebaseIdTokenForUid(pending.uid, pending.fbRefreshToken)) || pending.fbIdToken || null;
-      if (fbIdToken) {
-        await saveSealedProviderRecordToFirestoreRest(
-          pending.uid,
-          provider,
-          sealAesJson(stored),
-          fbIdToken,
-        );
-      }
-    }
+    const curUidMap = uidTokens.get(pending.uid) ?? {};
+    curUidMap[provider] = stored;
+    uidTokens.set(pending.uid, curUidMap);
 
     clearLastProviderError(provider, ownerCtx);
     writeProviderSessionCookie(res, req, updated);
