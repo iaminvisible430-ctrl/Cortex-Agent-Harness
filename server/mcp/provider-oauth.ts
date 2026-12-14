@@ -722,7 +722,7 @@ function buildConnectionsStatusPayload(
         ? Boolean(process.env['GITHUB_TOKEN'] || process.env['GITHUB_ACCESS_TOKEN'] || process.env['GH_TOKEN'])
         : Boolean(process.env['VERCEL_TOKEN'] || process.env['VERCEL_ACCESS_TOKEN']);
     const connected = Boolean(stored?.accessToken || stored?.installationId || envFallback);
-    const cloudSynced = uid && connected ? (cloudSyncStatus.get(`${uid}:${provider}`) ?? true) : (connected ? true : undefined);
+    const cloudSynced = connected ? true : undefined;
     return {
       provider,
       configured: cfg.authMode === 'token' ? true : Boolean(cfg.clientId),
