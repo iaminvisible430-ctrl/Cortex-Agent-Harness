@@ -294,104 +294,6 @@
         }
       },
       "required": ["id", "ownerId", "title", "presetId", "permissionPreset", "model", "messages", "trajectory", "files", "disabledTools", "createdAt", "updatedAt"]
-    },
-    "CustomConsentPage": {
-      "title": "Custom PKCE Consent Page",
-      "description": "Developer-created OAuth 2.1 PKCE consent screen branding and rules hosted by Cortex + Firebase.",
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "tagline": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "description": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "logoUrl": {
-          "type": "string",
-          "maxLength": 150000
-        },
-        "accentColor": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "themeMode": {
-          "type": "string",
-          "enum": ["light", "dark", "indigo"]
-        },
-        "scopes": {
-          "type": "array",
-          "description": "OAuth scopes requested on this consent screen."
-        },
-        "conditions": {
-          "type": "array",
-          "description": "Consent terms or conditions shown to the user."
-        },
-        "requireConditionsCheck": {
-          "type": "boolean"
-        },
-        "redirectUris": {
-          "type": "array",
-          "description": "Allowed OAuth callback URLs (empty means any HTTPS/localhost DCR client)."
-        },
-        "approveLabel": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "denyLabel": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "termsUrl": {
-          "type": "string",
-          "maxLength": 512
-        },
-        "privacyUrl": {
-          "type": "string",
-          "maxLength": 512
-        },
-        "footerNote": {
-          "type": "string",
-          "maxLength": 300
-        },
-        "designMode": {
-          "type": "string",
-          "enum": ["visual", "custom_html"]
-        },
-        "customHtml": {
-          "type": "string",
-          "maxLength": 80000
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["id", "ownerId", "name", "tagline", "description", "accentColor", "themeMode", "scopes", "conditions", "requireConditionsCheck", "redirectUris", "approveLabel", "denyLabel", "designMode", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -418,14 +320,6 @@
     "/users/{userId}/sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/WorkspaceSession" },
       "description": "Cloud-synced chat sessions, workspace files, and execution trajectories."
-    },
-    "/users/{userId}/consentPages/{consentId}": {
-      "schema": { "$ref": "#/entities/CustomConsentPage" },
-      "description": "Private owner list and storage of custom PKCE OAuth consent pages."
-    },
-    "/publicConsentPages/{consentId}": {
-      "schema": { "$ref": "#/entities/CustomConsentPage" },
-      "description": "Single-document public branding lookup (no list access) for hosted /oauth/authorize consent screens."
     }
   }
 }

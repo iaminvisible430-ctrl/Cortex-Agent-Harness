@@ -1,15 +1,14 @@
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
-import { verifyFirebaseIdToken, verifyMcpBearerToken } from './backend-mcp.ts';
-import { getConsentPageByIdAsync } from './consent-pages.ts';
+import { verifyFirebaseIdToken } from './backend-mcp.ts';
 import {
   rememberUserFirebaseTokens,
   sealFirebaseRefreshToken,
   unsealFirebaseRefreshToken,
 } from './firestore-rest.ts';
-import { getSharedSigningSecret } from './secret.ts';
 
 interface GlobalOAuthState {
+  signingSecret?: Buffer;
   usedCodes?: Set<string>;
   revokedTokens?: Set<string>;
 }
@@ -21,7 +20,13 @@ if (!g.__cortexOAuthState) {
 const oauthState = g.__cortexOAuthState;
 
 export function getOAuthSigningSecret(): Buffer {
-  return getSharedSigningSecret();
+  if (process.env.MCP_SIGNING_SECRET) {
+    return createHash('sha256').update(process.env.MCP_SIGNING_SECRET).digest();
+  }
+  if (!oauthState.signingSecret) {
+    oauthState.signingSecret = randomBytes(32);
+  }
+  return oauthState.signingSecret;
 }
 
 function getUsedCodes(): Set<string> {
@@ -106,7 +111,6 @@ interface AuthCodePayload {
   email: string;
   clientId: string;
   clientName?: string;
-  consentId?: string;
   redirectUri: string;
   codeChallenge: string;
   scope: string;
@@ -121,7 +125,6 @@ export interface OAuthAccessTokenPayload {
   email: string;
   clientId: string;
   clientName?: string;
-  consentId?: string;
   scope: string;
   resource?: string;
   fbRef?: string;
@@ -135,7 +138,6 @@ interface OAuthRefreshTokenPayload {
   email: string;
   clientId: string;
   clientName?: string;
-  consentId?: string;
   scope: string;
   resource?: string;
   fbRef?: string;
@@ -282,16 +284,13 @@ export function handleDynamicClientRegister(req: Request, res: Response): void {
 }
 
 // Validate authorization query parameters before rendering Consent UI
-export async function handleValidateAuthorizeRequest(req: Request, res: Response): Promise<void> {
+export function handleValidateAuthorizeRequest(req: Request, res: Response): void {
   const clientId = String(req.query.client_id ?? '');
   const redirectUri = String(req.query.redirect_uri ?? '');
   const responseType = String(req.query.response_type ?? '');
   const codeChallenge = String(req.query.code_challenge ?? '');
   const codeChallengeMethod = String(req.query.code_challenge_method ?? '');
-  const consentId = String(req.query.consent_id ?? '').trim();
   const scope = String(req.query.scope ?? SUPPORTED_SCOPES.join(' ')).trim();
-
-  const customPage = consentId ? await getConsentPageByIdAsync(consentId) : null;
 
   const client = verifySignedPayload<RegisteredOAuthClient>(CLIENT_PREFIX, clientId);
   if (!client) {
@@ -306,14 +305,6 @@ export async function handleValidateAuthorizeRequest(req: Request, res: Response
     res.status(400).json({
       error: 'invalid_redirect_uri',
       error_description: 'The redirect_uri does not match the registered client redirect_uris.',
-    });
-    return;
-  }
-
-  if (customPage && customPage.redirectUris.length > 0 && !customPage.redirectUris.includes(redirectUri)) {
-    res.status(400).json({
-      error: 'invalid_redirect_uri',
-      error_description: 'The redirect_uri is not on this custom consent page allowlist.',
     });
     return;
   }
@@ -343,14 +334,9 @@ export async function handleValidateAuthorizeRequest(req: Request, res: Response
 
   res.json({
     valid: true,
-    clientName: customPage?.name || client.clientName,
+    clientName: client.clientName,
     redirectHost,
-    consentId: customPage?.id || undefined,
-    scopes: scope
-      ? scope.split(/\s+/).filter(Boolean)
-      : customPage?.scopes?.length
-        ? customPage.scopes
-        : SUPPORTED_SCOPES,
+    scopes: scope ? scope.split(/\s+/).filter(Boolean) : SUPPORTED_SCOPES,
   });
 }
 
@@ -360,7 +346,6 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     idToken?: string;
     fbRefreshToken?: string;
     client_id?: string;
-    consent_id?: string;
     redirect_uri?: string;
     response_type?: string;
     code_challenge?: string;
@@ -387,7 +372,6 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     : undefined;
 
   const clientId = String(body.client_id ?? '');
-  const consentId = String(body.consent_id ?? '').trim() || undefined;
   const redirectUri = String(body.redirect_uri ?? '');
   const codeChallenge = String(body.code_challenge ?? '');
   const codeChallengeMethod = String(body.code_challenge_method ?? '');
@@ -399,17 +383,6 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
       error_description: 'Client or redirect_uri validation failed.',
     });
     return;
-  }
-
-  if (consentId) {
-    const customPage = await getConsentPageByIdAsync(consentId);
-    if (customPage && customPage.redirectUris.length > 0 && !customPage.redirectUris.includes(redirectUri)) {
-      res.status(400).json({
-        error: 'invalid_redirect_uri',
-        error_description: 'The redirect_uri is not allowed for this consent page.',
-      });
-      return;
-    }
   }
 
   if (!codeChallenge || codeChallenge.length < 43 || codeChallengeMethod !== 'S256') {
@@ -427,7 +400,6 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     email: user.email,
     clientId,
     clientName: client.clientName,
-    ...(consentId ? { consentId } : {}),
     redirectUri,
     codeChallenge,
     scope,
@@ -564,7 +536,6 @@ export function handleOAuthToken(req: Request, res: Response): void {
       email: payload.email,
       clientId: payload.clientId,
       clientName: payload.clientName || client.clientName,
-      ...(payload.consentId ? { consentId: payload.consentId } : {}),
       scope: payload.scope,
       resource: payload.resource,
       ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
@@ -578,7 +549,6 @@ export function handleOAuthToken(req: Request, res: Response): void {
       email: payload.email,
       clientId: payload.clientId,
       clientName: payload.clientName || client.clientName,
-      ...(payload.consentId ? { consentId: payload.consentId } : {}),
       scope: payload.scope,
       resource: payload.resource,
       ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
@@ -637,7 +607,6 @@ export function handleOAuthToken(req: Request, res: Response): void {
       email: payload.email,
       clientId: payload.clientId,
       clientName: payload.clientName || client.clientName,
-      ...(payload.consentId ? { consentId: payload.consentId } : {}),
       scope: payload.scope,
       resource: payload.resource,
       ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
@@ -651,7 +620,6 @@ export function handleOAuthToken(req: Request, res: Response): void {
       email: payload.email,
       clientId: payload.clientId,
       clientName: payload.clientName || client.clientName,
-      ...(payload.consentId ? { consentId: payload.consentId } : {}),
       scope: payload.scope,
       resource: payload.resource,
       ...(payload.fbRef ? { fbRef: payload.fbRef } : {}),
@@ -682,82 +650,4 @@ export function handleOAuthRevoke(req: Request, res: Response): void {
   const refresh = verifySignedPayload<OAuthRefreshTokenPayload>(REFRESH_PREFIX, token);
   if (refresh?.tokenId) getRevokedOAuthTokens().add(refresh.tokenId);
   res.status(200).json({ ok: true });
-}
-
-export async function handleConsentDiscoveryMetadata(req: Request, res: Response): Promise<void> {
-  const origin = getPublicOrigin(req);
-  const consentId = String(req.params.consentId ?? '').trim();
-  const page = consentId ? await getConsentPageByIdAsync(consentId) : null;
-  if (!page) {
-    res.status(404).json({ error: 'not_found', error_description: 'Consent page not found.' });
-    return;
-  }
-  res.json({
-    issuer: origin,
-    authorization_endpoint: `${origin}/oauth/authorize?consent_id=${encodeURIComponent(page.id)}`,
-    token_endpoint: `${origin}/api/oauth/token`,
-    registration_endpoint: `${origin}/api/oauth/register`,
-    revocation_endpoint: `${origin}/api/oauth/revoke`,
-    introspection_endpoint: `${origin}/api/pkce-sdk/verify-token`,
-    scopes_supported: page.scopes.length > 0 ? page.scopes : SUPPORTED_SCOPES,
-    response_types_supported: ['code'],
-    response_modes_supported: ['query'],
-    grant_types_supported: ['authorization_code', 'refresh_token'],
-    token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
-    code_challenge_methods_supported: ['S256'],
-    authorization_response_iss_parameter_supported: true,
-    consent_page_id: page.id,
-    service_name: page.name,
-  });
-}
-
-export function handleVerifyPkceSdkToken(req: Request, res: Response): void {
-  const body = (req.body ?? {}) as { token?: string; consent_id?: string };
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-  const rawToken = String(body.token || (bearerMatch ? bearerMatch[1] : '') || '').trim();
-  if (!rawToken) {
-    res.status(400).json({ active: false, error: 'missing_token' });
-    return;
-  }
-
-  const oauthPayload = verifyOAuthAccessToken(rawToken);
-  if (oauthPayload) {
-    if (body.consent_id && oauthPayload.consentId && oauthPayload.consentId !== body.consent_id) {
-      res.status(403).json({
-        active: false,
-        error: 'consent_id_mismatch',
-        error_description: 'Token was not minted for the requested consent page.',
-      });
-      return;
-    }
-    res.json({
-      active: true,
-      token_type: 'oauth_pkce',
-      uid: oauthPayload.uid,
-      email: oauthPayload.email,
-      client_id: oauthPayload.clientId,
-      client_name: oauthPayload.clientName,
-      consent_id: oauthPayload.consentId,
-      scope: oauthPayload.scope,
-      exp: Math.floor(oauthPayload.exp / 1000),
-    });
-    return;
-  }
-
-  const mcpPayload = verifyMcpBearerToken(rawToken);
-  if (mcpPayload) {
-    res.json({
-      active: true,
-      token_type: 'mcp_bearer',
-      uid: mcpPayload.uid,
-      email: mcpPayload.email,
-      client_name: mcpPayload.clientName,
-      scope: SUPPORTED_SCOPES.join(' '),
-      iat: Math.floor(mcpPayload.iat / 1000),
-    });
-    return;
-  }
-
-  res.status(401).json({ active: false, error: 'invalid_or_expired_token' });
 }

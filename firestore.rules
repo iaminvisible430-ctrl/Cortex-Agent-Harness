@@ -119,67 +119,6 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidCustomConsentPage(data, userId, consentId) {
-      return data.keys().hasAll([
-          'id', 'ownerId', 'name', 'tagline', 'description', 'accentColor', 'themeMode',
-          'scopes', 'conditions', 'requireConditionsCheck', 'redirectUris',
-          'approveLabel', 'denyLabel', 'designMode', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'id', 'ownerId', 'name', 'tagline', 'description', 'logoUrl', 'accentColor', 'themeMode',
-          'scopes', 'conditions', 'requireConditionsCheck', 'redirectUris',
-          'approveLabel', 'denyLabel', 'termsUrl', 'privacyUrl', 'footerNote',
-          'designMode', 'customHtml', 'createdAt', 'updatedAt'
-        ])
-        && data.id == consentId
-        && isValidId(data.id)
-        && data.ownerId == userId
-        && isValidId(data.ownerId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.tagline is string && data.tagline.size() <= 240
-        && data.description is string && data.description.size() <= 1200
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 150000))
-        && data.accentColor is string && data.accentColor.size() >= 3 && data.accentColor.size() <= 32
-        && data.themeMode in ['light', 'dark', 'indigo']
-        && data.scopes is list && data.scopes.size() <= 20 && (data.scopes.size() == 0 || data.scopes[0] is string)
-        && data.conditions is list && data.conditions.size() <= 20 && (data.conditions.size() == 0 || data.conditions[0] is string)
-        && data.requireConditionsCheck is bool
-        && data.redirectUris is list && data.redirectUris.size() <= 20 && (data.redirectUris.size() == 0 || data.redirectUris[0] is string)
-        && data.approveLabel is string && data.approveLabel.size() >= 1 && data.approveLabel.size() <= 60
-        && data.denyLabel is string && data.denyLabel.size() >= 1 && data.denyLabel.size() <= 60
-        && (!('termsUrl' in data) || (data.termsUrl is string && data.termsUrl.size() <= 512))
-        && (!('privacyUrl' in data) || (data.privacyUrl is string && data.privacyUrl.size() <= 512))
-        && (!('footerNote' in data) || (data.footerNote is string && data.footerNote.size() <= 300))
-        && data.designMode in ['visual', 'custom_html']
-        && (!('customHtml' in data) || (data.customHtml is string && data.customHtml.size() <= 80000))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    match /publicConsentPages/{consentId} {
-      allow get: if isValidId(consentId);
-      allow list: if false;
-      allow create: if isValidId(consentId)
-        && isOwner(incoming().ownerId)
-        && isValidCustomConsentPage(incoming(), incoming().ownerId, consentId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isValidId(consentId)
-        && isOwner(existing().ownerId)
-        && isValidCustomConsentPage(incoming(), existing().ownerId, consentId)
-        && incoming().id == existing().id
-        && incoming().ownerId == existing().ownerId
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'tagline', 'description', 'logoUrl', 'accentColor', 'themeMode',
-          'scopes', 'conditions', 'requireConditionsCheck', 'redirectUris',
-          'approveLabel', 'denyLabel', 'termsUrl', 'privacyUrl', 'footerNote',
-          'designMode', 'customHtml', 'updatedAt'
-        ]);
-      allow delete: if isValidId(consentId) && isOwner(existing().ownerId);
-    }
-
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow create: if isValidId(userId) && isOwner(userId)
@@ -280,28 +219,6 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'presetId', 'permissionPreset', 'model', 'messages', 'trajectory', 'files', 'disabledTools', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
-      }
-
-      match /consentPages/{consentId} {
-        allow get: if isValidId(userId) && isValidId(consentId) && isOwner(userId);
-        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
-        allow create: if isValidId(userId) && isValidId(consentId) && isOwner(userId)
-          && isValidCustomConsentPage(incoming(), userId, consentId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isValidId(userId) && isValidId(consentId) && isOwner(userId)
-          && isValidCustomConsentPage(incoming(), userId, consentId)
-          && incoming().id == existing().id
-          && incoming().ownerId == existing().ownerId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'tagline', 'description', 'logoUrl', 'accentColor', 'themeMode',
-            'scopes', 'conditions', 'requireConditionsCheck', 'redirectUris',
-            'approveLabel', 'denyLabel', 'termsUrl', 'privacyUrl', 'footerNote',
-            'designMode', 'customHtml', 'updatedAt'
-          ]);
-        allow delete: if isValidId(userId) && isValidId(consentId) && isOwner(userId);
       }
     }
   }

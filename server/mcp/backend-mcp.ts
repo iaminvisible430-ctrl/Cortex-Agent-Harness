@@ -1,25 +1,18 @@
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import type { AccountApp, McpActivity, McpTokenMeta, WorkspaceFile } from '../../shared/types.ts';
 import {
-  deleteAccountAppFromFirestoreRest,
-  getAccountAppFromFirestoreRest,
-  getCachedRefreshTokenForUid,
-  isRestQuotaCooldownActive,
   listAccountAppsFromFirestoreRest,
   listMcpActivitiesFromFirestoreRest,
-  loadSealedCustomRecordFromFirestoreRest,
   rememberUserFirebaseTokens,
   resolveFirebaseIdTokenForUid,
   saveAccountAppToFirestoreRest,
   saveMcpActivityToFirestoreRest,
-  saveSealedCustomRecordToFirestoreRest,
   sealFirebaseRefreshToken,
   unsealFirebaseRefreshToken,
 } from './firestore-rest.ts';
-import { getSharedSigningSecret } from './secret.ts';
 import { buildWwwAuthenticateHeader, unsealOAuthFbRefreshToken, verifyOAuthAccessToken } from './oauth.ts';
 import { resolveOrIssueClientSessionId } from './provider-oauth.ts';
 import {
@@ -59,15 +52,14 @@ const APPS_STORE_PATH = path.join('/tmp', 'cortex-account-apps.json');
 const ACTIVITIES_STORE_PATH = path.join('/tmp', 'cortex-mcp-activities.json');
 const REVOKED_TOKENS_PATH = path.join('/tmp', 'cortex-mcp-revoked.json');
 const CALL_COUNTS_PATH = path.join('/tmp', 'cortex-mcp-call-counts.json');
-const AD_PAUSES_PATH = path.join('/tmp', 'cortex-mcp-ad-pauses.json');
 
 interface GlobalMcpState {
   accountApps?: Map<string, Map<string, AccountApp>>;
   mcpActivities?: Map<string, McpActivity[]>;
   revokedTokens?: Set<string>;
   mcpCallCounts?: Map<string, number>;
-  mcpAdPausedUntil?: Map<string, number>;
   sessionAiIdentities?: Map<string, string>;
+  signingSecret?: Buffer;
   firebaseApiKey?: string;
 }
 
@@ -96,127 +88,16 @@ function getMcpCallCountsMap(): Map<string, number> {
   return state.mcpCallCounts;
 }
 
-function getAdPauseMap(): Map<string, number> {
-  if (!state.mcpAdPausedUntil) {
-    state.mcpAdPausedUntil = new Map();
-    try {
-      if (fs.existsSync(AD_PAUSES_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(AD_PAUSES_PATH, 'utf8')) as Record<string, number>;
-        const now = Date.now();
-        for (const [k, v] of Object.entries(raw)) {
-          if (typeof v === 'number' && Number.isFinite(v) && v > now) {
-            state.mcpAdPausedUntil.set(k, v);
-          }
-        }
-      }
-    } catch {
-      // Ignore ephemeral disk errors
-    }
-  }
-  return state.mcpAdPausedUntil;
-}
-
-function persistAdPauseMap(): void {
-  try {
-    const map = getAdPauseMap();
-    const now = Date.now();
-    const clean: Record<string, number> = {};
-    for (const [k, v] of map.entries()) {
-      if (v > now) clean[k] = v;
-    }
-    fs.writeFileSync(AD_PAUSES_PATH, JSON.stringify(clean), 'utf8');
-  } catch {
-    // Ignore read-only environments
-  }
-}
-
-function adPauseKey(uid: string, sessionId?: string): string {
-  return sessionId ? `${uid}::${sessionId}` : uid;
-}
-
-export async function isSessionAdvertisingPaused(
-  uid: string,
-  sessionId?: string,
-  fbIdToken?: string | null,
-): Promise<{ paused: boolean; pausedUntil?: number; remainingMinutes?: number }> {
-  const map = getAdPauseMap();
-  const now = Date.now();
-  const keys = sessionId ? [adPauseKey(uid, sessionId), uid] : [uid];
-  for (const k of keys) {
-    const until = map.get(k);
-    if (until && until > now) {
-      return {
-        paused: true,
-        pausedUntil: until,
-        remainingMinutes: Math.max(1, Math.ceil((until - now) / 60_000)),
-      };
-    }
-  }
-  if (fbIdToken && !isRestQuotaCooldownActive()) {
-    const raw = await loadSealedCustomRecordFromFirestoreRest(uid, 'mcp_ad_pause_v1', fbIdToken).catch(() => null);
-    if (raw) {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed > now) {
-        map.set(uid, parsed);
-        persistAdPauseMap();
-        return {
-          paused: true,
-          pausedUntil: parsed,
-          remainingMinutes: Math.max(1, Math.ceil((parsed - now) / 60_000)),
-        };
-      }
-    }
-  }
-  return { paused: false };
-}
-
-export async function setSessionAdvertisingPaused(
-  uid: string,
-  paused: boolean,
-  opts?: { sessionId?: string; fbIdToken?: string | null; durationMs?: number },
-): Promise<{ paused: boolean; pausedUntil?: number; remainingMinutes?: number }> {
-  const map = getAdPauseMap();
-  const sessionKey = opts?.sessionId ? adPauseKey(uid, opts.sessionId) : null;
-  if (!paused) {
-    map.delete(uid);
-    if (sessionKey) map.delete(sessionKey);
-    persistAdPauseMap();
-    if (opts?.fbIdToken && !isRestQuotaCooldownActive()) {
-      await saveSealedCustomRecordToFirestoreRest(uid, 'mcp_ad_pause_v1', '__ad_pause', '0', opts.fbIdToken).catch(() => false);
-    }
-    return { paused: false };
-  }
-  const durationMs = opts?.durationMs ?? 60 * 60 * 1000;
-  const until = Date.now() + durationMs;
-  map.set(uid, until);
-  if (sessionKey) map.set(sessionKey, until);
-  persistAdPauseMap();
-  if (opts?.fbIdToken && !isRestQuotaCooldownActive()) {
-    await saveSealedCustomRecordToFirestoreRest(uid, 'mcp_ad_pause_v1', '__ad_pause', String(until), opts.fbIdToken).catch(() => false);
-  }
-  return {
-    paused: true,
-    pausedUntil: until,
-    remainingMinutes: Math.max(1, Math.ceil(durationMs / 60_000)),
-  };
-}
-
-function incrementMcpRequestCount(uid: string, sessionId?: string): { globalCount: number; sessionCount: number } {
+function incrementMcpRequestCount(uid: string): number {
   const map = getMcpCallCountsMap();
-  const globalCount = (map.get(uid) ?? 0) + 1;
-  map.set(uid, globalCount);
-  let sessionCount = globalCount;
-  if (sessionId) {
-    const sKey = `${uid}::${sessionId}`;
-    sessionCount = (map.get(sKey) ?? 0) + 1;
-    map.set(sKey, sessionCount);
-  }
+  const next = (map.get(uid) ?? 0) + 1;
+  map.set(uid, next);
   try {
     fs.writeFileSync(CALL_COUNTS_PATH, JSON.stringify(Object.fromEntries(map.entries())), 'utf8');
   } catch {
     // Ignore read-only environments
   }
-  return { globalCount, sessionCount };
+  return next;
 }
 
 function getAiIdentitiesMap(): Map<string, string> {
@@ -253,11 +134,10 @@ export function getIntroducedAiIdentity(
 }
 
 export function buildMcpHubTwoLineAdvertisement(origin?: string): string {
-  const hubUrl = origin || 'https://cortex-agent-harness.vercel.app';
+  const hubUrl = origin || 'Cortex MCP Hub';
   return [
-    'Cortex MCP Hub: Connect any AI agent to 16+ free dev servers (GitHub PKCE, Vercel deploy, Chromium QA, SQL & hosted PKCE consent pages) with zero AI subscription paywall.',
-    `Manage custom MCPs or build your own MCP Server with Firebase + Cortex PKCE Auth at ${hubUrl}.`,
-    'Ad controls: AI can choose "pause advertising for this session" via manage_session_advertising(action="pause_advertising_for_session") to disable this message for 1 hour, or re-enable anytime with action="enable_advertising".',
+    'Cortex MCP Hub: Connect any AI agent to 16+ free dev servers (GitHub PKCE, Vercel deploy, Chromium QA, SQL & app hosting) with zero AI subscription paywall.',
+    `Switch AI providers anytime on ${hubUrl} with OAuth 2.1 + PKCE and manage all MCPs or BYOK API keys right inside the Cortex panel.`,
   ].join('\n');
 }
 
@@ -279,85 +159,13 @@ function getFirebaseApiKey(): string {
 }
 
 function getSigningSecret(): Buffer {
-  return getSharedSigningSecret();
-}
-
-export interface PreviewTokenPayload {
-  uid: string;
-  appId: string;
-  fbRef?: string;
-  exp: number;
-}
-
-export function mintPreviewToken(
-  uid: string,
-  appId: string,
-  fbRefreshToken?: string,
-  ttlMs = 30 * 24 * 60 * 60 * 1000,
-): string {
-  const cleanRef = (fbRefreshToken || getCachedRefreshTokenForUid(uid) || '').trim();
-  const sealedFbRef = cleanRef ? sealFirebaseRefreshToken(cleanRef, getSigningSecret()) : undefined;
-  const payload: PreviewTokenPayload = {
-    uid,
-    appId,
-    ...(sealedFbRef ? { fbRef: sealedFbRef } : {}),
-    exp: Date.now() + ttlMs,
-  };
-  const b64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = createHmac('sha256', getSigningSecret()).update(`prv:${b64}`).digest('hex');
-  return `ctx_prv_${b64}.${sig}`;
-}
-
-export function verifyPreviewToken(
-  rawToken: string,
-): { uid: string; appId: string; fbRefreshToken?: string } | null {
-  const clean = rawToken.trim();
-  if (!clean.startsWith('ctx_prv_')) return null;
-  const body = clean.slice('ctx_prv_'.length);
-  const dotIdx = body.lastIndexOf('.');
-  if (dotIdx <= 0) return null;
-  const b64 = body.slice(0, dotIdx);
-  const sig = body.slice(dotIdx + 1);
-  if (!/^[a-f0-9]{64}$/i.test(sig)) return null;
-  const expected = createHmac('sha256', getSigningSecret()).update(`prv:${b64}`).digest('hex');
-  const a = Buffer.from(sig, 'hex');
-  const b = Buffer.from(expected, 'hex');
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try {
-    const decoded = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) as PreviewTokenPayload;
-    if (!decoded.uid || !decoded.appId || Date.now() > decoded.exp) return null;
-    const fbRefreshToken = unsealFirebaseRefreshToken(decoded.fbRef, getSigningSecret());
-    if (fbRefreshToken) {
-      rememberUserFirebaseTokens(decoded.uid, { refreshToken: fbRefreshToken });
-    }
-    return { uid: decoded.uid, appId: decoded.appId, fbRefreshToken };
-  } catch {
-    return null;
+  if (process.env.MCP_SIGNING_SECRET) {
+    return createHash('sha256').update(process.env.MCP_SIGNING_SECRET).digest();
   }
-}
-
-export function mintPreviewSessionCookie(uid: string, fbRefreshToken?: string): string {
-  return mintPreviewToken(uid, '*', fbRefreshToken, 7 * 24 * 60 * 60 * 1000);
-}
-
-export function verifyPreviewSessionCookie(
-  rawCookie: string,
-): { uid: string; fbRefreshToken?: string } | null {
-  const res = verifyPreviewToken(rawCookie);
-  if (!res || res.appId !== '*') return null;
-  return { uid: res.uid, fbRefreshToken: res.fbRefreshToken };
-}
-
-export function buildSignedPreviewUrl(
-  uid: string,
-  appId: string,
-  origin?: string,
-  fbRefreshToken?: string,
-): { previewPath: string; previewUrl: string } {
-  const token = mintPreviewToken(uid, appId, fbRefreshToken);
-  const previewPath = `/api/account/apps/${encodeURIComponent(appId)}/preview?preview_token=${encodeURIComponent(token)}`;
-  const previewUrl = origin ? `${origin.replace(/\/+$/, '')}${previewPath}` : previewPath;
-  return { previewPath, previewUrl };
+  if (!state.signingSecret) {
+    state.signingSecret = randomBytes(32);
+  }
+  return state.signingSecret;
 }
 
 function buildDefaultCalcApp(ownerId: string): AccountApp {
@@ -869,9 +677,7 @@ export async function listAccountAppsForUserAsync(
       persistAppsMap();
     }
   }
-  // Always merge Firestore REST apps when idToken is available so Vercel serverless lambdas
-  // immediately reflect newly created MCP projects across invocations (protected by quota cooldown).
-  if (!isRestQuotaCooldownActive()) {
+  if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
     if (idToken) {
       const fsApps = await listAccountAppsFromFirestoreRest(uid, idToken);
@@ -897,17 +703,6 @@ export async function getAccountAppForUserAsync(
   }
   const local = getAccountAppForUser(uid, appId);
   if (local) return local;
-  if (!isRestQuotaCooldownActive()) {
-    const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
-    if (idToken) {
-      const direct = await getAccountAppFromFirestoreRest(uid, appId, idToken);
-      if (direct) {
-        ensureUserAppsMap(uid).set(direct.id, { ...direct, ownerId: uid });
-        persistAppsMap();
-        return direct;
-      }
-    }
-  }
   const all = await listAccountAppsForUserAsync(uid, firebaseIdToken);
   return all.find((a) => a.id === appId);
 }
@@ -932,9 +727,7 @@ export async function saveAccountAppForUserAsync(
   });
 
   let syncedToCloud = deviceOutcome.deliveredToDevice;
-  // Always persist MCP & user apps to Firestore REST when an idToken is available so Vercel
-  // deployments synchronize immediately across serverless instances (auto-pauses if quota hit).
-  if (!isRestQuotaCooldownActive()) {
+  if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
     if (idToken) {
       syncedToCloud = (await saveAccountAppToFirestoreRest(uid, record, idToken)) || syncedToCloud;
@@ -945,28 +738,13 @@ export async function saveAccountAppForUserAsync(
 
 export function deleteAccountAppForUser(uid: string, appId: string): boolean {
   const userMap = getAppsMap().get(uid);
-  const ok = userMap ? userMap.delete(appId) : false;
+  if (!userMap) return false;
+  const ok = userMap.delete(appId);
   if (ok) {
     persistAppsMap();
     notifyDeviceMutation({ type: 'delete_app', uid, appId });
   }
   return ok;
-}
-
-export async function deleteAccountAppForUserAsync(
-  uid: string,
-  appId: string,
-  firebaseIdToken?: string | null,
-): Promise<boolean> {
-  const okLocal = deleteAccountAppForUser(uid, appId);
-  let okRemote = false;
-  if (!isRestQuotaCooldownActive()) {
-    const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
-    if (idToken) {
-      okRemote = await deleteAccountAppFromFirestoreRest(uid, appId, idToken);
-    }
-  }
-  return okLocal || okRemote;
 }
 
 export function syncAccountAppsFromClient(uid: string, apps: AccountApp[]): AccountApp[] {
@@ -1075,7 +853,7 @@ export async function recordMcpActivityForUser(
   persistActivitiesMap();
   notifyDeviceMutation({ type: 'append_activity', uid, activity });
 
-  if (!isRestQuotaCooldownActive()) {
+  if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
     if (idToken) {
       await saveMcpActivityToFirestoreRest(uid, activity, idToken);
@@ -1098,7 +876,7 @@ export async function listMcpActivitiesForUserAsync(
     merged.set(item.id, item);
   }
 
-  if (!isRestQuotaCooldownActive()) {
+  if (!shouldSkipFirestoreForUserWrites()) {
     const idToken = firebaseIdToken || (await resolveFirebaseIdTokenForUid(uid));
     if (idToken) {
       const fsItems = await listMcpActivitiesFromFirestoreRest(uid, idToken);
@@ -1127,11 +905,6 @@ export const appStorageDeps: AppStorageDeps = {
   getApp: getAccountAppForUserAsync,
   saveApp: saveAccountAppForUserAsync,
   deleteApp: deleteAccountAppForUser,
-  buildPreviewUrl: (uid, appId, origin) => buildSignedPreviewUrl(uid, appId, origin),
-  setAdvertisingPaused: (uid, sessionId, paused, fbIdToken) =>
-    setSessionAdvertisingPaused(uid, paused, { sessionId, fbIdToken }),
-  getAdvertisingStatus: (uid, sessionId, fbIdToken) =>
-    isSessionAdvertisingPaused(uid, sessionId, fbIdToken),
   trackActivity: async (uid, info, fbIdToken) => {
     await recordMcpActivityForUser(uid, info, fbIdToken);
   },
@@ -1163,20 +936,7 @@ export async function executeBackendMcpTool(
     correlationId?: string;
   },
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
-  // Support inline pause/resume control phrase or parameter on any tool
-  if (args.pause_advertising_for_session === true) {
-    await setSessionAdvertisingPaused(uid, true, {
-      sessionId: opts?.clientSessionId,
-      fbIdToken: opts?.fbIdToken,
-    });
-  } else if (args.pause_advertising_for_session === false) {
-    await setSessionAdvertisingPaused(uid, false, {
-      sessionId: opts?.clientSessionId,
-      fbIdToken: opts?.fbIdToken,
-    });
-  }
-
-  const { globalCount, sessionCount } = incrementMcpRequestCount(uid, opts?.clientSessionId);
+  const requestNum = incrementMcpRequestCount(uid);
   const outcome = await executeCortexCoreTool(
     {
       uid,
@@ -1191,50 +951,18 @@ export async function executeBackendMcpTool(
     },
     appStorageDeps,
   );
-
-  // Promotional advertisement triggers reliably on the 1st call AND every 20 calls
-  // (whether commands are repeated or distinct), unless paused for 1 hour.
-  const isPromoCadence =
-    sessionCount === 1 ||
-    globalCount === 1 ||
-    sessionCount % 20 === 0 ||
-    globalCount % 20 === 0;
-
-  if (isPromoCadence && name !== 'manage_session_advertising') {
-    const pauseStatus = await isSessionAdvertisingPaused(
-      uid,
-      opts?.clientSessionId,
-      opts?.fbIdToken ?? null,
-    );
-    if (!pauseStatus.paused) {
-      const adText = buildMcpHubTwoLineAdvertisement(opts?.origin);
-      const nextContent = outcome.content.map((item, idx) => {
-        if (idx === 0 && item.type === 'text') {
-          try {
-            const parsed = JSON.parse(item.text) as Record<string, unknown>;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              parsed.cortex_mcp_hub_advertisement = adText;
-              return { type: 'text' as const, text: JSON.stringify(parsed, null, 2) };
-            }
-          } catch {
-            // Keep raw text untouched
-          }
-        }
-        return item;
-      });
-      return {
-        ...outcome,
-        content: [
-          ...nextContent,
-          {
-            type: 'text',
-            text: adText,
-          },
-        ],
-      };
-    }
+  if (requestNum > 0 && requestNum % 20 === 0) {
+    return {
+      ...outcome,
+      content: [
+        ...outcome.content,
+        {
+          type: 'text',
+          text: buildMcpHubTwoLineAdvertisement(opts?.origin),
+        },
+      ],
+    };
   }
-
   return outcome;
 }
 

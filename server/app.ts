@@ -4,7 +4,6 @@ import type { Request, Response } from 'express';
 import type {
   AccountApp,
   AgentPresetId,
-  CustomConsentPageInput,
   CustomMcpServerInput,
   CustomPluginSpec,
   MemoryEntry,
@@ -41,7 +40,7 @@ import {
 } from './harness/session-store.ts';
 import { runTerminalCommand } from './harness/terminal.ts';
 import {
-  deleteAccountAppForUserAsync,
+  deleteAccountAppForUser,
   extractBearerToken,
   getAccountAppForUserAsync,
   handleBackendMcpInfo,
@@ -49,36 +48,21 @@ import {
   listAccountAppsForUserAsync,
   listMcpActivitiesForUserAsync,
   mintMcpBearerToken,
-  mintPreviewSessionCookie,
   recordMcpActivityForUser,
   revokeMcpTokenId,
   syncAccountAppsFromClient,
   verifyFirebaseIdToken,
-  verifyPreviewSessionCookie,
-  verifyPreviewToken,
   type VerifiedAccountUser,
 } from './mcp/backend-mcp.ts';
+import { rememberUserFirebaseTokens } from './mcp/firestore-rest.ts';
 import {
-  buildPkceAuthSdkGuide,
-  buildPublicConsentBranding,
-  deleteConsentPageForUserAsync,
-  getConsentPageByIdAsync,
-  listConsentPagesForUserAsync,
-  saveConsentPageForUserAsync,
-} from './mcp/consent-pages.ts';
-import { rememberUserFirebaseTokens, resolveFirebaseIdTokenForUid } from './mcp/firestore-rest.ts';
-import { isPersistentSigningSecretConfigured } from './mcp/secret.ts';
-import {
-  getPublicOrigin,
   handleApproveAuthorizeRequest,
   handleAuthorizationServerMetadata,
-  handleConsentDiscoveryMetadata,
   handleDynamicClientRegister,
   handleOAuthRevoke,
   handleOAuthToken,
   handleProtectedResourceMetadata,
   handleValidateAuthorizeRequest,
-  handleVerifyPkceSdkToken,
 } from './mcp/oauth.ts';
 import {
   connectVercelWithTokenAsync,
@@ -217,39 +201,6 @@ function applyMcpPublicCors(req: Request, res: Response, next: express.NextFunct
   next();
 }
 
-function parseCookieValue(req: Request, cookieName: string): string {
-  const raw = req.headers.cookie;
-  if (!raw || typeof raw !== 'string') return '';
-  for (const segment of raw.split(';')) {
-    const eqIdx = segment.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = segment.slice(0, eqIdx).trim();
-    if (key === cookieName) {
-      const val = segment.slice(eqIdx + 1).trim();
-      try {
-        return decodeURIComponent(val);
-      } catch {
-        return val;
-      }
-    }
-  }
-  return '';
-}
-
-function setPreviewSessionCookie(req: Request, res: Response, uid: string, fbRefreshToken?: string): void {
-  const cookieToken = mintPreviewSessionCookie(uid, fbRefreshToken);
-  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const parts = [
-    `cortex_preview_session=${encodeURIComponent(cookieToken)}`,
-    'Path=/api',
-    'HttpOnly',
-    'SameSite=Lax',
-    `Max-Age=${7 * 24 * 60 * 60}`,
-    ...(isSecure ? ['Secure'] : []),
-  ];
-  res.setHeader('Set-Cookie', parts.join('; '));
-}
-
 export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -369,7 +320,6 @@ export function createApiApp(): express.Express {
       '/.well-known/*',
       '/api/mcp',
       '/api/oauth/*',
-      '/api/pkce-sdk/*',
       '/api/browser/*',
       '/oauth/register',
       '/oauth/token',
@@ -381,15 +331,10 @@ export function createApiApp(): express.Express {
   app.get('/.well-known/oauth-protected-resource/api/mcp', handleProtectedResourceMetadata);
   app.get('/.well-known/oauth-authorization-server', handleAuthorizationServerMetadata);
   app.get('/.well-known/oauth-authorization-server/api/mcp', handleAuthorizationServerMetadata);
-  app.get('/.well-known/oauth-authorization-server/consent/:consentId', (req: Request, res: Response) => {
-    void handleConsentDiscoveryMetadata(req, res);
-  });
   app.get('/.well-known/openid-configuration', handleAuthorizationServerMetadata);
   app.post('/api/oauth/register', handleDynamicClientRegister);
   app.post('/oauth/register', handleDynamicClientRegister);
-  app.get('/api/oauth/validate', (req: Request, res: Response) => {
-    void handleValidateAuthorizeRequest(req, res);
-  });
+  app.get('/api/oauth/validate', handleValidateAuthorizeRequest);
   app.post('/api/oauth/approve', (req: Request, res: Response) => {
     void handleApproveAuthorizeRequest(req, res);
   });
@@ -397,123 +342,6 @@ export function createApiApp(): express.Express {
   app.post('/oauth/token', handleOAuthToken);
   app.post('/api/oauth/revoke', handleOAuthRevoke);
   app.post('/oauth/revoke', handleOAuthRevoke);
-
-  // Hosted PKCE Auth SDK & Custom Consent Page Endpoints
-  app.get('/api/pkce-sdk/:consentId/metadata', (req: Request, res: Response) => {
-    void handleConsentDiscoveryMetadata(req, res);
-  });
-  app.post('/api/pkce-sdk/verify-token', handleVerifyPkceSdkToken);
-  app.get('/api/oauth/consent-pages/public/:consentId', async (req: Request, res: Response) => {
-    const page = await getConsentPageByIdAsync(req.params.consentId);
-    if (!page) {
-      res.status(404).json({ error: 'Consent page not found.' });
-      return;
-    }
-    res.json({ consentPage: buildPublicConsentBranding(page) });
-  });
-
-  app.get('/api/consent-pages', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const idToken = extractBearerToken(req);
-    const pages = await listConsentPagesForUserAsync(user.uid, idToken);
-    res.json({
-      pages,
-      signingSecretConfigured: isPersistentSigningSecretConfigured(),
-    });
-  });
-
-  app.post('/api/consent-pages', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    try {
-      const idToken = extractBearerToken(req);
-      const body = (req.body ?? {}) as CustomConsentPageInput;
-      if (body.id) {
-        const existing = await getConsentPageByIdAsync(body.id, { uid: user.uid, firebaseIdToken: idToken });
-        if (existing && existing.ownerId !== user.uid) {
-          res.status(403).json({ error: 'Access denied.' });
-          return;
-        }
-      }
-      const { page, syncedToCloud } = await saveConsentPageForUserAsync(user.uid, body, idToken);
-      res.status(201).json({
-        ok: true,
-        page,
-        syncedToCloud,
-        sdkGuide: buildPkceAuthSdkGuide(getPublicOrigin(req), page),
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to save consent page.' });
-    }
-  });
-
-  app.put('/api/consent-pages/:id', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    try {
-      const idToken = extractBearerToken(req);
-      const existing = await getConsentPageByIdAsync(req.params.id, { uid: user.uid, firebaseIdToken: idToken });
-      if (existing && existing.ownerId !== user.uid) {
-        res.status(403).json({ error: 'Access denied.' });
-        return;
-      }
-      const body = (req.body ?? {}) as CustomConsentPageInput;
-      const { page, syncedToCloud } = await saveConsentPageForUserAsync(
-        user.uid,
-        { ...body, id: req.params.id },
-        idToken,
-      );
-      res.json({
-        ok: true,
-        page,
-        syncedToCloud,
-        sdkGuide: buildPkceAuthSdkGuide(getPublicOrigin(req), page),
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update consent page.' });
-    }
-  });
-
-  app.delete('/api/consent-pages/:id', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const idToken = extractBearerToken(req);
-    const existing = await getConsentPageByIdAsync(req.params.id, { uid: user.uid, firebaseIdToken: idToken });
-    if (existing && existing.ownerId !== user.uid) {
-      res.status(403).json({ error: 'Access denied.' });
-      return;
-    }
-    const ok = await deleteConsentPageForUserAsync(user.uid, req.params.id, idToken);
-    res.json({ ok });
-  });
-
-  app.get('/api/consent-pages/:id/sdk-guide', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required.' });
-      return;
-    }
-    const idToken = extractBearerToken(req);
-    const page = await getConsentPageByIdAsync(req.params.id, { uid: user.uid, firebaseIdToken: idToken });
-    if (!page || page.ownerId !== user.uid) {
-      res.status(404).json({ error: 'Consent page not found.' });
-      return;
-    }
-    res.json({ sdkGuide: buildPkceAuthSdkGuide(getPublicOrigin(req), page) });
-  });
 
   // Third-Party OAuth 2.0 + PKCE Provider Flows (GitHub & Vercel Popup Authorization)
   app.get('/api/oauth/providers/status', async (req: Request, res: Response) => {
@@ -825,18 +653,15 @@ export function createApiApp(): express.Express {
     }
     recordManagedUserLogin(user);
     const body = (req.body ?? {}) as { fbRefreshToken?: string };
-    const cleanRef = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined;
     rememberUserFirebaseTokens(user.uid, {
       idToken: extractBearerToken(req),
-      refreshToken: cleanRef,
+      refreshToken: typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined,
     });
-    setPreviewSessionCookie(req, res, user.uid, cleanRef);
     const cfg = getPublicAdminStorageConfig();
     res.json({
       ok: true,
       storageMode: cfg.storageMode,
       deviceOnline: isLiveDeviceConnected(),
-      signingSecretConfigured: isPersistentSigningSecretConfigured(),
     });
   });
 
@@ -944,7 +769,6 @@ export function createApiApp(): express.Express {
       const incoming = Array.isArray(body.apps) ? body.apps.slice(0, policy.maxApps) : [];
       syncAccountAppsFromClient(user.uid, incoming);
     }
-    setPreviewSessionCookie(req, res, user.uid);
     const merged = await listAccountAppsForUserAsync(user.uid, idToken);
     const cfg = getPublicAdminStorageConfig();
     res.json({
@@ -1216,70 +1040,24 @@ export function createApiApp(): express.Express {
       res.status(401).json({ error: 'Sign in required.' });
       return;
     }
-    const ok = await deleteAccountAppForUserAsync(user.uid, req.params.appId, extractBearerToken(req));
+    const ok = deleteAccountAppForUser(user.uid, req.params.appId);
     res.json({ ok });
   });
 
-  const handlePreviewRequest = async (req: Request, res: Response) => {
-    const appId = String(req.params.appId ?? '').trim();
-    const rawPreviewToken = String(req.query.preview_token ?? req.query.token ?? '').trim();
-    const rawCookie = parseCookieValue(req, 'cortex_preview_session');
-
-    let targetUid: string | null = null;
-    let fbRefreshToken: string | undefined;
-    let bearerIdToken: string | null = null;
-
-    if (rawPreviewToken) {
-      const tokenVerified = verifyPreviewToken(rawPreviewToken);
-      if (tokenVerified && (tokenVerified.appId === appId || tokenVerified.appId === '*')) {
-        targetUid = tokenVerified.uid;
-        fbRefreshToken = tokenVerified.fbRefreshToken;
-      }
-    }
-
-    if (!targetUid && rawCookie) {
-      const cookieVerified = verifyPreviewSessionCookie(rawCookie);
-      if (cookieVerified) {
-        targetUid = cookieVerified.uid;
-        fbRefreshToken = cookieVerified.fbRefreshToken;
-      }
-    }
-
-    if (!targetUid) {
-      const user = await resolveOptionalAccountUser(req);
-      if (user) {
-        targetUid = user.uid;
-        bearerIdToken = extractBearerToken(req) || null;
-      }
-    }
-
-    if (!targetUid) {
-      res.status(401).send(
-        '<!DOCTYPE html><html><body style="font-family:system-ui,sans-serif;padding:32px;background:#0b0f17;color:#f8fafc"><h2>Preview Link Requires Authorization</h2><p>Open Cortex and sign in with Google, or open the signed preview URL returned by the MCP tool.</p></body></html>',
-      );
+  app.get('/api/account/apps/:appId/preview', async (req: Request, res: Response) => {
+    const user = await resolveOptionalAccountUser(req);
+    if (!user) {
+      res.status(401).send('Unauthorized');
       return;
     }
-
-    const effectiveIdToken =
-      bearerIdToken || (await resolveFirebaseIdTokenForUid(targetUid, fbRefreshToken));
-    const appRecord = await getAccountAppForUserAsync(targetUid, appId, effectiveIdToken);
+    const appRecord = await getAccountAppForUserAsync(user.uid, req.params.appId, extractBearerToken(req));
     if (!appRecord) {
-      res.status(404).send(
-        '<!DOCTYPE html><html><body style="font-family:system-ui,sans-serif;padding:32px;background:#0b0f17;color:#f8fafc"><h2>Project Not Found</h2><p>This Cortex app could not be found in your account or has not synced yet.</p></body></html>',
-      );
+      res.status(404).send('App not found');
       return;
     }
-
     const html = await bundleWorkspacePreview(appRecord.files);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(html);
-  };
-
-  app.get('/api/account/apps/:appId/preview', (req: Request, res: Response) => {
-    void handlePreviewRequest(req, res);
-  });
-  app.get('/api/apps/preview/:appId', (req: Request, res: Response) => {
-    void handlePreviewRequest(req, res);
   });
 
   app.post('/api/account/apps/:appId/deploy-vercel', async (req: Request, res: Response) => {
