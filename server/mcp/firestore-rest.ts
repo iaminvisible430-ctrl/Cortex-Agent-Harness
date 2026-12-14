@@ -524,6 +524,10 @@ export async function saveSealedProviderRecordToFirestoreRest(
     const existingRes = await fetch(docUrl, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
+    if (!existingRes.ok && existingRes.status !== 404) {
+      console.error(`Provider token Firestore read failed (${provider}): HTTP ${existingRes.status}`);
+      return false;
+    }
     const exists = existingRes.ok;
     const existingDoc = exists
       ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
@@ -566,8 +570,16 @@ export async function saveSealedProviderRecordToFirestoreRest(
         ],
       }),
     });
-    return await handleRestWriteQuotaCheck(writeRes);
-  } catch {
+    const saved = await handleRestWriteQuotaCheck(writeRes);
+    if (!saved) {
+      console.error(`Provider token Firestore write failed (${provider}): HTTP ${writeRes.status}`);
+    }
+    return saved;
+  } catch (err) {
+    console.error(
+      `Provider token Firestore persistence exception (${provider}):`,
+      err instanceof Error ? err.message : 'Unknown persistence error',
+    );
     return false;
   }
 }
