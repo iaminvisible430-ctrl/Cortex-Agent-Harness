@@ -44,17 +44,23 @@ async function handleRestWriteQuotaCheck(res: Response): Promise<boolean> {
 }
 
 function getFirebaseConfig(): FirebaseAppletConfig {
-  if (bridge.config) return bridge.config;
+  if (bridge.config?.projectId && bridge.config?.apiKey) return bridge.config;
+  let fileConfig: FirebaseAppletConfig = {};
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      bridge.config = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
-      return bridge.config;
+      fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
     }
   } catch {
-    // Ignore missing config
+    // Fall back to deployment environment configuration.
   }
-  return {};
+  bridge.config = {
+    projectId: fileConfig.projectId || process.env['FIREBASE_PROJECT_ID']?.trim(),
+    apiKey: fileConfig.apiKey || process.env['FIREBASE_API_KEY']?.trim(),
+    firestoreDatabaseId:
+      fileConfig.firestoreDatabaseId || process.env['FIRESTORE_DATABASE_ID']?.trim(),
+  };
+  return bridge.config;
 }
 
 function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> {
