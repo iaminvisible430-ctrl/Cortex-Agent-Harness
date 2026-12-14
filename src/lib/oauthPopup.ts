@@ -60,14 +60,17 @@ export function useProviderOAuth(authUser: User | null) {
     }
   }, []);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (verify = false) => {
     try {
       const idToken = authUser ? await authUser.getIdToken() : null;
-      const res = await fetch('/api/oauth/providers/status', {
+      const fbRefresh = authUser?.refreshToken || '';
+      const url = verify ? '/api/oauth/providers/status?verify=1' : '/api/oauth/providers/status';
+      const res = await fetch(url, {
         credentials: 'include',
         headers: {
           ...getProviderClientHeaders(),
           ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
         },
       });
       if (res.ok) {
@@ -83,7 +86,7 @@ export function useProviderOAuth(authUser: User | null) {
   }, [authUser]);
 
   useEffect(() => {
-    void refreshStatus();
+    void refreshStatus(true);
   }, [refreshStatus]);
 
   useEffect(() => {
@@ -188,11 +191,13 @@ export function useProviderOAuth(authUser: User | null) {
 
       try {
         const idToken = authUser ? await authUser.getIdToken() : null;
+        const fbRefresh = authUser?.refreshToken || '';
         const res = await fetch(`/api/oauth/providers/${provider}/url`, {
           credentials: 'include',
           headers: {
             ...getProviderClientHeaders(),
             ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
           },
         });
         const data = (await res.json()) as {
@@ -339,6 +344,7 @@ export function useProviderOAuth(authUser: User | null) {
       setLoadingProvider('vercel');
       try {
         const idToken = authUser ? await authUser.getIdToken() : null;
+        const fbRefresh = authUser?.refreshToken || '';
         const res = await fetch('/api/oauth/providers/vercel/token', {
           method: 'POST',
           credentials: 'include',
@@ -346,8 +352,12 @@ export function useProviderOAuth(authUser: User | null) {
             'Content-Type': 'application/json',
             ...getProviderClientHeaders(),
             ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
           },
-          body: JSON.stringify({ token: vercelToken.trim() }),
+          body: JSON.stringify({
+            token: vercelToken.trim(),
+            ...(fbRefresh ? { fbRefreshToken: fbRefresh } : {}),
+          }),
         });
         const data = (await res.json().catch(() => ({}))) as ProviderConnectionsStatus & {
           error?: string;
@@ -376,12 +386,14 @@ export function useProviderOAuth(authUser: User | null) {
       setError(null);
       try {
         const idToken = authUser ? await authUser.getIdToken() : null;
+        const fbRefresh = authUser?.refreshToken || '';
         const res = await fetch(`/api/oauth/providers/${provider}/disconnect`, {
           method: 'POST',
           credentials: 'include',
           headers: {
             ...getProviderClientHeaders(),
             ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
           },
         });
         if (res.ok) {

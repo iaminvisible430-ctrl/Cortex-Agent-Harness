@@ -75,6 +75,7 @@ import {
   handleProviderOAuthCallback,
   isAllowedRequestOrigin,
   pushAppToGithubReal,
+  syncProviderCookiesToCloud,
 } from './mcp/provider-oauth.ts';
 import {
   readAiVaultAsync,
@@ -169,6 +170,12 @@ async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccount
     return null;
   }
   return verifyFirebaseIdToken(bearer);
+}
+
+function extractFirebaseRefreshHeader(req: Request): string | undefined {
+  const val = req.headers['x-firebase-refresh-token'];
+  const raw = Array.isArray(val) ? val[0] : val;
+  return typeof raw === 'string' && raw.trim().length > 10 ? raw.trim() : undefined;
 }
 
 async function resolveAdminUser(req: Request, res: Response): Promise<VerifiedAccountUser | null> {
@@ -347,8 +354,12 @@ export function createApiApp(): express.Express {
   app.get('/api/oauth/providers/status', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    if (user && idToken) {
-      rememberUserFirebaseTokens(user.uid, { idToken });
+    const fbRefreshToken = extractFirebaseRefreshHeader(req);
+    if (user && (idToken || fbRefreshToken)) {
+      rememberUserFirebaseTokens(user.uid, {
+        ...(idToken ? { idToken } : {}),
+        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
+      });
     }
     const status = await getProviderConnectionsStatusAsync(req, {
       uid: user?.uid,
@@ -365,10 +376,20 @@ export function createApiApp(): express.Express {
     }
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    if (user && idToken) {
-      rememberUserFirebaseTokens(user.uid, { idToken });
+    const fbRefreshToken = extractFirebaseRefreshHeader(req);
+    if (user && (idToken || fbRefreshToken)) {
+      rememberUserFirebaseTokens(user.uid, {
+        ...(idToken ? { idToken } : {}),
+        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
+      });
     }
-    const result = createProviderAuthorizationUrl(rawProvider, req, res, user?.uid);
+    const result = createProviderAuthorizationUrl(
+      rawProvider,
+      req,
+      res,
+      user?.uid,
+      user ? { idToken: idToken || undefined, refreshToken: fbRefreshToken } : undefined,
+    );
     if ('error' in result) {
       res.status(400).json(result);
       return;
@@ -394,12 +415,18 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'Forbidden request' });
       return;
     }
-    const body = (req.body ?? {}) as { token?: string };
+    const body = (req.body ?? {}) as { token?: string; fbRefreshToken?: string };
     const rawToken = typeof body.token === 'string' ? body.token : '';
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    if (user && idToken) {
-      rememberUserFirebaseTokens(user.uid, { idToken });
+    const fbRefreshToken =
+      (typeof body.fbRefreshToken === 'string' && body.fbRefreshToken.trim()) ||
+      extractFirebaseRefreshHeader(req);
+    if (user && (idToken || fbRefreshToken)) {
+      rememberUserFirebaseTokens(user.uid, {
+        ...(idToken ? { idToken } : {}),
+        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
+      });
     }
     try {
       const status = await connectVercelWithTokenAsync(req, res, rawToken, {
@@ -425,6 +452,13 @@ export function createApiApp(): express.Express {
     }
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
+    const fbRefreshToken = extractFirebaseRefreshHeader(req);
+    if (user && (idToken || fbRefreshToken)) {
+      rememberUserFirebaseTokens(user.uid, {
+        ...(idToken ? { idToken } : {}),
+        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
+      });
+    }
     await disconnectProviderAsync(rawProvider, req, res, {
       uid: user?.uid,
       fbIdToken: user ? idToken : null,
@@ -653,10 +687,13 @@ export function createApiApp(): express.Express {
     }
     recordManagedUserLogin(user);
     const body = (req.body ?? {}) as { fbRefreshToken?: string };
+    const bearerIdToken = extractBearerToken(req);
+    const cleanRefreshToken = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined;
     rememberUserFirebaseTokens(user.uid, {
-      idToken: extractBearerToken(req),
-      refreshToken: typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined,
+      idToken: bearerIdToken,
+      refreshToken: cleanRefreshToken,
     });
+    await syncProviderCookiesToCloud(req, user.uid, bearerIdToken || undefined).catch(() => false);
     const cfg = getPublicAdminStorageConfig();
     res.json({
       ok: true,

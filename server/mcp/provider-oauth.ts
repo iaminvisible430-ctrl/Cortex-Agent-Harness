@@ -17,6 +17,7 @@ import type {
 import {
   deleteSealedProviderRecordFromFirestoreRest,
   loadSealedProviderRecordFromFirestoreRest,
+  rememberUserFirebaseTokens,
   resolveFirebaseIdTokenForUid,
   saveSealedProviderRecordToFirestoreRest,
 } from './firestore-rest.ts';
@@ -40,6 +41,8 @@ interface PendingProviderState {
   authMode?: 'pkce' | 'integration';
   uid?: string;
   clientSessionId?: string;
+  fbIdToken?: string;
+  fbRefreshToken?: string;
   expiresAt: number;
 }
 
@@ -478,6 +481,32 @@ function buildConnectionsStatusPayload(
   };
 }
 
+export async function syncProviderCookiesToCloud(
+  req: Request,
+  uid: string,
+  fbIdToken?: string | null,
+): Promise<boolean> {
+  if (!uid) return false;
+  const clientSessionId = resolveOrIssueClientSessionId(req);
+  const session = readProviderSession(req, uid, clientSessionId);
+  const idToken = fbIdToken || (await resolveFirebaseIdTokenForUid(uid));
+  if (!idToken) return false;
+
+  let saved = false;
+  for (const provider of ['github', 'vercel'] as const) {
+    const stored = session[provider];
+    if (!stored?.accessToken && !stored?.installationId) continue;
+    const ok = await saveSealedProviderRecordToFirestoreRest(
+      uid,
+      provider,
+      sealAesJson(stored),
+      idToken,
+    );
+    saved = saved || ok;
+  }
+  return saved;
+}
+
 export function getProviderConnectionsStatus(
   req: Request,
   uid?: string,
@@ -655,6 +684,7 @@ export function createProviderAuthorizationUrl(
   req: Request,
   res: Response,
   uid?: string,
+  fbAuth?: { idToken?: string; refreshToken?: string },
 ):
   | { url: string; callbackUrl: string; pkceMethod: 'S256'; clientSessionId: string }
   | { error: string; callbackUrl: string; missingEnv: string[] } {
@@ -706,6 +736,8 @@ export function createProviderAuthorizationUrl(
     redirectUri: callbackUrl,
     authMode: cfg.authMode,
     ...(uid ? { uid } : {}),
+    ...(fbAuth?.idToken ? { fbIdToken: fbAuth.idToken } : {}),
+    ...(fbAuth?.refreshToken ? { fbRefreshToken: fbAuth.refreshToken } : {}),
     clientSessionId,
     expiresAt: now + STATE_TTL_MS,
   };
@@ -1132,11 +1164,16 @@ export async function handleProviderOAuthCallback(
     }
 
     if (pending.uid) {
+      rememberUserFirebaseTokens(pending.uid, {
+        ...(pending.fbIdToken ? { idToken: pending.fbIdToken } : {}),
+        ...(pending.fbRefreshToken ? { refreshToken: pending.fbRefreshToken } : {}),
+      });
       const curUidMap = uidTokens.get(pending.uid) ?? {};
       curUidMap[provider] = stored;
       uidTokens.set(pending.uid, curUidMap);
 
-      const fbIdToken = await resolveFirebaseIdTokenForUid(pending.uid);
+      const fbIdToken =
+        (await resolveFirebaseIdTokenForUid(pending.uid, pending.fbRefreshToken)) || pending.fbIdToken || null;
       if (fbIdToken) {
         await saveSealedProviderRecordToFirestoreRest(
           pending.uid,
