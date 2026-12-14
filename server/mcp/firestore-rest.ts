@@ -44,17 +44,23 @@ async function handleRestWriteQuotaCheck(res: Response): Promise<boolean> {
 }
 
 function getFirebaseConfig(): FirebaseAppletConfig {
-  if (bridge.config) return bridge.config;
+  if (bridge.config?.projectId && bridge.config?.apiKey) return bridge.config;
+  let fileConfig: FirebaseAppletConfig = {};
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      bridge.config = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
-      return bridge.config;
+      fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
     }
   } catch {
-    // Ignore missing config
+    // Fall back to deployment environment configuration.
   }
-  return {};
+  bridge.config = {
+    projectId: fileConfig.projectId || process.env['FIREBASE_PROJECT_ID']?.trim(),
+    apiKey: fileConfig.apiKey || process.env['FIREBASE_API_KEY']?.trim(),
+    firestoreDatabaseId:
+      fileConfig.firestoreDatabaseId || process.env['FIRESTORE_DATABASE_ID']?.trim(),
+  };
+  return bridge.config;
 }
 
 function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> {
@@ -518,6 +524,10 @@ export async function saveSealedProviderRecordToFirestoreRest(
     const existingRes = await fetch(docUrl, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
+    if (!existingRes.ok && existingRes.status !== 404) {
+      console.error(`Provider token Firestore read failed (${provider}): HTTP ${existingRes.status}`);
+      return false;
+    }
     const exists = existingRes.ok;
     const existingDoc = exists
       ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
@@ -560,8 +570,16 @@ export async function saveSealedProviderRecordToFirestoreRest(
         ],
       }),
     });
-    return await handleRestWriteQuotaCheck(writeRes);
-  } catch {
+    const saved = await handleRestWriteQuotaCheck(writeRes);
+    if (!saved) {
+      console.error(`Provider token Firestore write failed (${provider}): HTTP ${writeRes.status}`);
+    }
+    return saved;
+  } catch (err) {
+    console.error(
+      `Provider token Firestore persistence exception (${provider}):`,
+      err instanceof Error ? err.message : 'Unknown persistence error',
+    );
     return false;
   }
 }

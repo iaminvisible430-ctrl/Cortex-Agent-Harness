@@ -143,19 +143,18 @@ export function buildMcpHubTwoLineAdvertisement(origin?: string): string {
 
 function getFirebaseApiKey(): string {
   if (state.firebaseApiKey) return state.firebaseApiKey;
+  let apiKey = process.env['FIREBASE_API_KEY']?.trim() || '';
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
-      if (parsed.apiKey) {
-        state.firebaseApiKey = parsed.apiKey;
-        return parsed.apiKey;
-      }
+      if (parsed.apiKey) apiKey = parsed.apiKey;
     }
   } catch {
-    // Ignore missing config file
+    // Use the deployment environment fallback.
   }
-  return '';
+  state.firebaseApiKey = apiKey;
+  return apiKey;
 }
 
 function getSigningSecret(): Buffer {
