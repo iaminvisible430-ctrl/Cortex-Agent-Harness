@@ -2,9 +2,6 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AccountApp, CustomConsentPage, McpActivity } from '../../shared/types.ts';
-import { getSharedSigningSecret } from './secret.ts';
-
-const FB_REFRESH_CACHE_PATH = path.join('/tmp', 'cortex-fb-refresh.json');
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -46,38 +43,18 @@ async function handleRestWriteQuotaCheck(res: Response): Promise<boolean> {
   return false;
 }
 
-const DEFAULT_FIREBASE_APPLET_CONFIG: FirebaseAppletConfig = {
-  projectId: 'praxis-fountain-flsxp',
-  apiKey: 'AIzaSyAiLEkxDBiMImHlC440aYRBkR4je8mYBeo',
-  firestoreDatabaseId: 'ai-studio-deepseekharnesss-5263952d-b925-4bea-84f2-245d810b7862',
-};
-
 function getFirebaseConfig(): FirebaseAppletConfig {
-  if (bridge.config && bridge.config.projectId && bridge.config.apiKey) return bridge.config;
-  let parsed: FirebaseAppletConfig = {};
+  if (bridge.config) return bridge.config;
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
+      bridge.config = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
+      return bridge.config;
     }
   } catch {
     // Ignore missing config
   }
-  const merged: FirebaseAppletConfig = {
-    ...DEFAULT_FIREBASE_APPLET_CONFIG,
-    ...parsed,
-    ...(process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID
-      ? { projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID }
-      : {}),
-    ...(process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY
-      ? { apiKey: process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY }
-      : {}),
-    ...(process.env.FIRESTORE_DATABASE_ID || process.env.VITE_FIRESTORE_DATABASE_ID
-      ? { firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || process.env.VITE_FIRESTORE_DATABASE_ID }
-      : {}),
-  };
-  bridge.config = merged;
-  return merged;
+  return {};
 }
 
 function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> {
@@ -86,37 +63,8 @@ function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> 
 }
 
 function getRefreshTokenCache(): Map<string, string> {
-  if (!bridge.refreshTokenCache) {
-    bridge.refreshTokenCache = new Map();
-    try {
-      if (fs.existsSync(FB_REFRESH_CACHE_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(FB_REFRESH_CACHE_PATH, 'utf8')) as Record<string, string>;
-        const secret = getSharedSigningSecret();
-        for (const [uid, sealed] of Object.entries(raw)) {
-          if (!uid || typeof sealed !== 'string') continue;
-          const unsealed = unsealFirebaseRefreshToken(sealed, secret);
-          if (unsealed) bridge.refreshTokenCache.set(uid, unsealed);
-        }
-      }
-    } catch {
-      // Ignore corrupt or missing cache file
-    }
-  }
+  if (!bridge.refreshTokenCache) bridge.refreshTokenCache = new Map();
   return bridge.refreshTokenCache;
-}
-
-function persistRefreshTokenCache(): void {
-  try {
-    const secret = getSharedSigningSecret();
-    const out: Record<string, string> = {};
-    for (const [uid, token] of getRefreshTokenCache().entries()) {
-      const sealed = sealFirebaseRefreshToken(token, secret);
-      if (sealed) out[uid] = sealed;
-    }
-    fs.writeFileSync(FB_REFRESH_CACHE_PATH, JSON.stringify(out), { mode: 0o600 });
-  } catch {
-    // Ignore read-only environments
-  }
 }
 
 export function rememberUserFirebaseTokens(
@@ -131,11 +79,7 @@ export function rememberUserFirebaseTokens(
     });
   }
   if (opts.refreshToken) {
-    const prev = getRefreshTokenCache().get(uid);
-    if (prev !== opts.refreshToken) {
-      getRefreshTokenCache().set(uid, opts.refreshToken);
-      persistRefreshTokenCache();
-    }
+    getRefreshTokenCache().set(uid, opts.refreshToken);
   }
 }
 
@@ -220,9 +164,8 @@ export async function resolveFirebaseIdTokenForUid(
       idToken: data.id_token,
       expiresAt: Date.now() + ttlMs,
     });
-    if (data.refresh_token && data.refresh_token !== refreshToken) {
+    if (data.refresh_token) {
       getRefreshTokenCache().set(uid, data.refresh_token);
-      persistRefreshTokenCache();
     }
     return data.id_token;
   } catch {
@@ -568,30 +511,21 @@ export async function saveSealedProviderRecordToFirestoreRest(
   sealedValue: string,
   idToken: string,
 ): Promise<boolean> {
-  if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
-  if (!base || !idToken || !uid || sealedValue.length > 12000) return false;
+  if (!base || !idToken || !uid || sealedValue.length > 3900) return false;
   const cleanId = sanitizeDocId(`oauth_${provider}`);
   const docName = `${base.docsRoot}/users/${uid}/memories/${cleanId}`;
   const docUrl = `https://firestore.googleapis.com/v1/${docName}`;
   const commitUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}:commit`;
 
-  const attemptCommit = async (): Promise<{ ok: boolean; status: number }> => {
+  try {
     const existingRes = await fetch(docUrl, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    if (!existingRes.ok && existingRes.status !== 404) {
-      return { ok: false, status: existingRes.status };
-    }
     const exists = existingRes.ok;
     const existingDoc = exists
       ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
       : null;
-
-    if (exists && existingDoc?.fields) {
-      const existingVal = fromFirestoreValue(existingDoc.fields.value);
-      if (existingVal === sealedValue) return { ok: true, status: 200 };
-    }
 
     const fields: Record<string, FirestoreValue> = {
       id: { stringValue: cleanId },
@@ -630,25 +564,8 @@ export async function saveSealedProviderRecordToFirestoreRest(
         ],
       }),
     });
-    const ok = await handleRestWriteQuotaCheck(writeRes);
-    if (!ok) {
-      const errText = await writeRes.text().catch(() => '');
-      console.warn(`[firestore-rest] Failed saving oauth_${provider} (${writeRes.status}): ${errText.slice(0, 200)}`);
-    }
-    return { ok, status: writeRes.status };
-  };
-
-  try {
-    const first = await attemptCommit();
-    if (first.ok) return true;
-    // Retry once on concurrent create/update precondition conflict (400 / 409)
-    if (first.status === 400 || first.status === 409) {
-      const retry = await attemptCommit();
-      return retry.ok;
-    }
-    return false;
-  } catch (err) {
-    console.warn(`[firestore-rest] Error saving oauth_${provider}:`, err instanceof Error ? err.message : err);
+    return await handleRestWriteQuotaCheck(writeRes);
+  } catch {
     return false;
   }
 }

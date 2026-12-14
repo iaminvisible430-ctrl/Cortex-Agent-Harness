@@ -3,7 +3,6 @@ import type { Request, Response } from 'express';
 import { verifyFirebaseIdToken, verifyMcpBearerToken } from './backend-mcp.ts';
 import { getConsentPageByIdAsync } from './consent-pages.ts';
 import {
-  getCachedRefreshTokenForUid,
   rememberUserFirebaseTokens,
   sealFirebaseRefreshToken,
   unsealFirebaseRefreshToken,
@@ -381,9 +380,8 @@ export async function handleApproveAuthorizeRequest(req: Request, res: Response)
     return;
   }
 
-  const explicitFbRef = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : '';
-  const fbRefreshToken = explicitFbRef || getCachedRefreshTokenForUid(user.uid) || '';
-  rememberUserFirebaseTokens(user.uid, { idToken, refreshToken: explicitFbRef || fbRefreshToken || undefined });
+  const fbRefreshToken = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : '';
+  rememberUserFirebaseTokens(user.uid, { idToken, refreshToken: fbRefreshToken || undefined });
   const sealedFbRef = fbRefreshToken
     ? sealFirebaseRefreshToken(fbRefreshToken, getOAuthSigningSecret())
     : undefined;

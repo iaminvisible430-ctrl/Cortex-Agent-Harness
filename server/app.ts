@@ -91,8 +91,6 @@ import {
   handleProviderOAuthCallback,
   isAllowedRequestOrigin,
   pushAppToGithubReal,
-  recoverOrValidateProviderToken,
-  syncProviderCookiesToCloud,
 } from './mcp/provider-oauth.ts';
 import {
   readAiVaultAsync,
@@ -187,12 +185,6 @@ async function resolveOptionalAccountUser(req: Request): Promise<VerifiedAccount
     return null;
   }
   return verifyFirebaseIdToken(bearer);
-}
-
-function extractFirebaseRefreshHeader(req: Request): string | undefined {
-  const val = req.headers['x-firebase-refresh-token'];
-  const raw = Array.isArray(val) ? val[0] : val;
-  return typeof raw === 'string' && raw.trim().length > 10 ? raw.trim() : undefined;
 }
 
 async function resolveAdminUser(req: Request, res: Response): Promise<VerifiedAccountUser | null> {
@@ -527,45 +519,14 @@ export function createApiApp(): express.Express {
   app.get('/api/oauth/providers/status', async (req: Request, res: Response) => {
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    const fbRefreshToken = extractFirebaseRefreshHeader(req);
-    if (user && (idToken || fbRefreshToken)) {
-      rememberUserFirebaseTokens(user.uid, {
-        ...(idToken ? { idToken } : {}),
-        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
-      });
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
     }
-    const verify = req.query.verify === '1' || req.query.verify === 'true';
     const status = await getProviderConnectionsStatusAsync(req, {
       uid: user?.uid,
       fbIdToken: user ? idToken : null,
-      fbRefreshToken: user ? fbRefreshToken : null,
-      verify,
-      res,
     });
     res.json(status);
-  });
-
-  app.post('/api/oauth/providers/sync-cloud', async (req: Request, res: Response) => {
-    const user = await resolveOptionalAccountUser(req);
-    const idToken = extractBearerToken(req);
-    const fbRefreshToken = extractFirebaseRefreshHeader(req);
-    if (!user) {
-      res.status(401).json({ error: 'Sign in required for cloud sync.' });
-      return;
-    }
-    rememberUserFirebaseTokens(user.uid, {
-      ...(idToken ? { idToken } : {}),
-      ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
-    });
-    const backfilled = await syncProviderCookiesToCloud(req, user.uid, idToken || undefined);
-    const status = await getProviderConnectionsStatusAsync(req, {
-      uid: user.uid,
-      fbIdToken: idToken,
-      fbRefreshToken,
-      verify: true,
-      res,
-    });
-    res.json({ ok: true, backfilled, ...status });
   });
 
   app.get('/api/oauth/providers/:provider/url', async (req: Request, res: Response) => {
@@ -576,20 +537,10 @@ export function createApiApp(): express.Express {
     }
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    const fbRefreshToken = extractFirebaseRefreshHeader(req);
-    if (user && (idToken || fbRefreshToken)) {
-      rememberUserFirebaseTokens(user.uid, {
-        ...(idToken ? { idToken } : {}),
-        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
-      });
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
     }
-    const result = createProviderAuthorizationUrl(
-      rawProvider,
-      req,
-      res,
-      user?.uid,
-      user ? { idToken: idToken || undefined, refreshToken: fbRefreshToken } : undefined,
-    );
+    const result = createProviderAuthorizationUrl(rawProvider, req, res, user?.uid);
     if ('error' in result) {
       res.status(400).json(result);
       return;
@@ -615,18 +566,12 @@ export function createApiApp(): express.Express {
       res.status(403).json({ error: 'Forbidden request' });
       return;
     }
-    const body = (req.body ?? {}) as { token?: string; fbRefreshToken?: string };
+    const body = (req.body ?? {}) as { token?: string };
     const rawToken = typeof body.token === 'string' ? body.token : '';
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    const fbRefreshToken =
-      (typeof body.fbRefreshToken === 'string' && body.fbRefreshToken.trim()) ||
-      extractFirebaseRefreshHeader(req);
-    if (user && (idToken || fbRefreshToken)) {
-      rememberUserFirebaseTokens(user.uid, {
-        ...(idToken ? { idToken } : {}),
-        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
-      });
+    if (user && idToken) {
+      rememberUserFirebaseTokens(user.uid, { idToken });
     }
     try {
       const status = await connectVercelWithTokenAsync(req, res, rawToken, {
@@ -652,13 +597,6 @@ export function createApiApp(): express.Express {
     }
     const user = await resolveOptionalAccountUser(req);
     const idToken = extractBearerToken(req);
-    const fbRefreshToken = extractFirebaseRefreshHeader(req);
-    if (user && (idToken || fbRefreshToken)) {
-      rememberUserFirebaseTokens(user.uid, {
-        ...(idToken ? { idToken } : {}),
-        ...(fbRefreshToken ? { refreshToken: fbRefreshToken } : {}),
-      });
-    }
     await disconnectProviderAsync(rawProvider, req, res, {
       uid: user?.uid,
       fbIdToken: user ? idToken : null,
@@ -666,7 +604,6 @@ export function createApiApp(): express.Express {
     const status = await getProviderConnectionsStatusAsync(req, {
       uid: user?.uid,
       fbIdToken: user ? idToken : null,
-      fbRefreshToken: user ? fbRefreshToken : null,
     });
     res.json(status);
   });
@@ -889,13 +826,11 @@ export function createApiApp(): express.Express {
     recordManagedUserLogin(user);
     const body = (req.body ?? {}) as { fbRefreshToken?: string };
     const cleanRef = typeof body.fbRefreshToken === 'string' ? body.fbRefreshToken.trim() : undefined;
-    const bearerIdToken = extractBearerToken(req);
     rememberUserFirebaseTokens(user.uid, {
-      idToken: bearerIdToken,
+      idToken: extractBearerToken(req),
       refreshToken: cleanRef,
     });
     setPreviewSessionCookie(req, res, user.uid, cleanRef);
-    await syncProviderCookiesToCloud(req, user.uid, bearerIdToken || undefined).catch(() => false);
     const cfg = getPublicAdminStorageConfig();
     res.json({
       ok: true,
@@ -1383,48 +1318,12 @@ export function createApiApp(): express.Express {
 
     try {
       const body = (req.body ?? {}) as { projectName?: string };
-      let deployed: Awaited<ReturnType<typeof deployAppToVercelReal>>;
-      try {
-        deployed = await deployAppToVercelReal(
-          vercelToken,
-          appRecord,
-          body.projectName,
-          vercelCreds?.teamId,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
-        const httpStatus = (err as { status?: number })?.status;
-        if (httpStatus === 401 || (httpStatus === undefined && /401|unauthorized|invalid token|not authorized/i.test(msg))) {
-          const rec = await recoverOrValidateProviderToken('vercel', {
-            req,
-            uid: user.uid,
-            fbIdToken: idToken,
-            failedToken: vercelToken,
-            httpStatus,
-            reason: msg,
-          });
-          if (rec.recovered && rec.token) {
-            deployed = await deployAppToVercelReal(
-              rec.token,
-              appRecord,
-              body.projectName,
-              rec.teamId ?? vercelCreds?.teamId,
-            );
-          } else if (rec.invalidated) {
-            res.status(401).json({
-              error: 'vercel_not_connected',
-              authRequired: true,
-              provider: 'vercel',
-              message: msg,
-            });
-            return;
-          } else {
-            throw err;
-          }
-        } else {
-          throw err;
-        }
-      }
+      const deployed = await deployAppToVercelReal(
+        vercelToken,
+        appRecord,
+        body.projectName,
+        vercelCreds?.teamId,
+      );
       await recordMcpActivityForUser(
         user.uid,
         {
@@ -1479,48 +1378,12 @@ export function createApiApp(): express.Express {
 
     try {
       const body = (req.body ?? {}) as { repositoryName?: string; visibility?: 'public' | 'private' };
-      let pushed: Awaited<ReturnType<typeof pushAppToGithubReal>>;
-      try {
-        pushed = await pushAppToGithubReal(
-          githubToken,
-          appRecord,
-          body.repositoryName,
-          body.visibility === 'private' ? 'private' : 'public',
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
-        const httpStatus = (err as { status?: number })?.status;
-        if (httpStatus === 401 || (httpStatus === undefined && /401|bad credentials|unauthorized|token expired|requires authentication/i.test(msg))) {
-          const rec = await recoverOrValidateProviderToken('github', {
-            req,
-            uid: user.uid,
-            fbIdToken: idToken,
-            failedToken: githubToken,
-            httpStatus,
-            reason: msg,
-          });
-          if (rec.recovered && rec.token) {
-            pushed = await pushAppToGithubReal(
-              rec.token,
-              appRecord,
-              body.repositoryName,
-              body.visibility === 'private' ? 'private' : 'public',
-            );
-          } else if (rec.invalidated) {
-            res.status(401).json({
-              error: 'github_not_connected',
-              authRequired: true,
-              provider: 'github',
-              message: msg,
-            });
-            return;
-          } else {
-            throw err;
-          }
-        } else {
-          throw err;
-        }
-      }
+      const pushed = await pushAppToGithubReal(
+        githubToken,
+        appRecord,
+        body.repositoryName,
+        body.visibility === 'private' ? 'private' : 'public',
+      );
       await recordMcpActivityForUser(
         user.uid,
         {

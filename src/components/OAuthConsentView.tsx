@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
@@ -14,17 +14,14 @@ import {
   LogIn,
   LogOut,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Wrench,
 } from 'lucide-react';
 import { CortexLogoMark } from './CortexOrb.tsx';
 import { McpAppIcon } from './McpAppIcons.tsx';
 import { useProviderOAuth } from '../lib/oauthPopup.ts';
-import type {
-  ConsentDesignMode,
-  ConsentThemeMode,
-  OAuthProviderId,
-} from '../../shared/types.ts';
+import type { CustomConsentPage, OAuthProviderId } from '../../shared/types.ts';
 
 interface OAuthConsentViewProps {
   authUser: User | null;
@@ -37,62 +34,21 @@ interface ValidationResult {
   valid: boolean;
   clientName: string;
   redirectHost: string;
-  scopes: string[];
   consentId?: string;
-}
-
-interface PublicConsentBranding {
-  id: string;
-  name: string;
-  tagline: string;
-  description: string;
-  logoUrl?: string;
-  accentColor: string;
-  themeMode: ConsentThemeMode;
   scopes: string[];
-  conditions: string[];
-  requireConditionsCheck: boolean;
-  approveLabel: string;
-  denyLabel: string;
-  termsUrl?: string;
-  privacyUrl?: string;
-  footerNote?: string;
-  designMode: ConsentDesignMode;
-  customHtml?: string;
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function sanitizeImageSrc(raw?: string): string {
-  const val = (raw ?? '').trim();
-  if (!val) return '';
-  if (/^https?:\/\//i.test(val)) return val;
-  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(val)) return val;
-  return '';
-}
-
-function sanitizeHttpUrl(raw?: string): string {
-  const val = (raw ?? '').trim();
-  if (!val) return '';
-  return /^https?:\/\//i.test(val) ? val : '';
-}
+type PublicConsentPage = Omit<CustomConsentPage, 'ownerId'>;
 
 const SCOPE_LABELS: Record<string, { title: string; detail: string; icon: React.ReactNode }> = {
   'mcp:tools': {
-    title: 'Run Cortex MCP tools',
-    detail: 'Execute web search, Vercel/GitHub deployment tools, and read workspace metadata',
+    title: 'Run MCP tools',
+    detail: 'Execute authorized tools and read scoped workspace metadata',
     icon: <Wrench className="h-4 w-4 text-[#7C68EE]" />,
   },
   'mcp:apps': {
     title: 'Create & manage account apps',
-    detail: 'Build, inspect, preview, and deploy web apps saved to your Cortex account',
+    detail: 'Build, inspect, preview, and deploy web apps saved to your account',
     icon: <FolderGit2 className="h-4 w-4 text-[#7C68EE]" />,
   },
   'mcp:terminal': {
@@ -101,6 +57,65 @@ const SCOPE_LABELS: Record<string, { title: string; detail: string; icon: React.
     icon: <Terminal className="h-4 w-4 text-[#7C68EE]" />,
   },
 };
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeLogoForHtml(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'))) {
+      return u.toString();
+    }
+  } catch {
+    // Ignore invalid URL
+  }
+  return '';
+}
+
+function interpolateConsentHtml(
+  template: string,
+  page: PublicConsentPage,
+  ctx: {
+    scopes: string[];
+    redirectHost: string;
+    userEmail: string;
+    userName: string;
+  },
+): string {
+  const safeLogo = escapeHtml(safeLogoForHtml(page.logoUrl));
+  const conditionsHtml =
+    page.conditions.length > 0
+      ? `<ul>${page.conditions.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}</ul>`
+      : '';
+  const scopesText = ctx.scopes.map((s) => escapeHtml(s)).join(', ');
+
+  return template
+    .replaceAll('{{APP_NAME}}', escapeHtml(page.name))
+    .replaceAll('{{TAGLINE}}', escapeHtml(page.tagline || ''))
+    .replaceAll('{{APP_DESCRIPTION}}', escapeHtml(page.description || ''))
+    .replaceAll('{{LOGO_URL}}', safeLogo)
+    .replaceAll('{{REDIRECT_HOST}}', escapeHtml(ctx.redirectHost))
+    .replaceAll('{{SCOPES}}', scopesText)
+    .replaceAll('{{CONDITIONS_HTML}}', conditionsHtml)
+    .replaceAll('{{USER_EMAIL}}', escapeHtml(ctx.userEmail))
+    .replaceAll('{{USER_NAME}}', escapeHtml(ctx.userName))
+    .replaceAll('{{CONSENT_ID}}', escapeHtml(page.id))
+    .replaceAll('{{ACCENT_COLOR}}', escapeHtml(page.accentColor || '#7C68EE'))
+    .replaceAll('{{APPROVE_LABEL}}', escapeHtml(page.approveLabel || 'Allow Access'))
+    .replaceAll('{{DENY_LABEL}}', escapeHtml(page.denyLabel || 'Deny'));
+}
 
 export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   authUser,
@@ -111,6 +126,8 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
 
   const clientId = params.get('client_id') ?? '';
+  const consentId = params.get('consent_id') ?? '';
+  const isPreviewMode = params.get('preview') === '1';
   const redirectUri = params.get('redirect_uri') ?? '';
   const responseType = params.get('response_type') ?? '';
   const codeChallenge = params.get('code_challenge') ?? '';
@@ -118,17 +135,16 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
   const state = params.get('state') ?? '';
   const scope = params.get('scope') ?? 'mcp:tools mcp:apps mcp:terminal';
   const resource = params.get('resource') ?? '';
-  const consentId = (params.get('consent_id') ?? '').trim();
-  const isPreviewMode = params.get('preview') === '1';
 
-  const hasClientOAuthParams = Boolean(clientId || redirectUri || codeChallenge || (consentId && isPreviewMode));
+  const hasClientOAuthParams = Boolean(clientId || redirectUri || codeChallenge);
 
   const [validating, setValidating] = useState(hasClientOAuthParams);
   const [validation, setValidation] = useState<ValidationResult | null>(null);
-  const [customBranding, setCustomBranding] = useState<PublicConsentBranding | null>(null);
+  const [customPage, setCustomPage] = useState<PublicConsentPage | null>(null);
+  const [loadingCustomPage, setLoadingCustomPage] = useState(Boolean(consentId));
   const [conditionsAccepted, setConditionsAccepted] = useState(false);
-  const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [previewNotice, setPreviewNotice] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showVercelTokenForm, setShowVercelTokenForm] = useState(false);
@@ -147,24 +163,30 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
     disconnect,
   } = useProviderOAuth(authUser);
 
-  // Fetch optional hosted custom consent page branding (?consent_id=...)
   useEffect(() => {
     if (!consentId) {
-      setCustomBranding(null);
+      setCustomPage(null);
+      setLoadingCustomPage(false);
       return;
     }
     let cancelled = false;
     async function loadBranding() {
+      setLoadingCustomPage(true);
       try {
         const res = await fetch(`/api/oauth/consent-pages/public/${encodeURIComponent(consentId)}`);
-        if (!res.ok) return;
-        const data = (await res.json()) as { page?: PublicConsentBranding };
-        if (!cancelled && data.page) {
-          setCustomBranding(data.page);
-          setConditionsAccepted(!data.page.requireConditionsCheck || !data.page.conditions?.length);
+        const data = (await res.json()) as { consentPage?: PublicConsentPage; error?: string };
+        if (cancelled) return;
+        if (res.ok && data.consentPage) {
+          setCustomPage(data.consentPage);
+        } else {
+          setErrorText((prev) => prev || data.error || 'Custom PKCE consent page not found.');
         }
       } catch {
-        // Fallback to default consent UI
+        if (!cancelled) {
+          setErrorText((prev) => prev || 'Unable to load custom PKCE consent page.');
+        }
+      } finally {
+        if (!cancelled) setLoadingCustomPage(false);
       }
     }
     void loadBranding();
@@ -178,26 +200,6 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
       setValidating(false);
       return;
     }
-    if (isPreviewMode && consentId) {
-      let redirectHost = 'preview.cortex.local';
-      try {
-        if (redirectUri) redirectHost = new URL(redirectUri).host || redirectHost;
-      } catch {
-        // Keep preview host
-      }
-      setValidation({
-        valid: true,
-        clientName: customBranding?.name || 'Hosted PKCE Preview Client',
-        redirectHost,
-        scopes: customBranding?.scopes?.length
-          ? customBranding.scopes
-          : scope.split(/\s+/).filter(Boolean),
-        consentId,
-      });
-      setValidating(false);
-      return;
-    }
-
     let cancelled = false;
     async function validate() {
       setValidating(true);
@@ -228,27 +230,18 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [consentId, customBranding, hasClientOAuthParams, isPreviewMode, redirectUri, scope]);
+  }, [hasClientOAuthParams]);
 
-  const requiresConditionAgreement = Boolean(
-    customBranding?.requireConditionsCheck && (customBranding.conditions?.length ?? 0) > 0,
-  );
-
-  const handleApprove = useCallback(async () => {
-    if (!validation || submitting) return;
-    if (isPreviewMode) {
-      setPreviewNotice('Preview mode: Authorization simulated cleanly (no external redirect occurred).');
+  const handleApprove = async () => {
+    if (isPreviewMode && !hasClientOAuthParams) {
+      setPreviewNotice('Preview mode: Approve clicked. Real PKCE redirects happen when invoked by an MCP client.');
       return;
     }
-    if (!authUser) {
-      setErrorText('Please sign in with Google before approving access.');
+    if (!authUser || !validation || submitting) return;
+    if (customPage && customPage.conditions.length > 0 && customPage.requireConditionsCheck && !conditionsAccepted) {
+      setErrorText('Please review and accept the authorization conditions before continuing.');
       return;
     }
-    if (requiresConditionAgreement && !conditionsAccepted) {
-      setErrorText('Please review and accept the stated consent conditions first.');
-      return;
-    }
-
     setSubmitting(true);
     setErrorText(null);
     try {
@@ -260,6 +253,7 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
           idToken,
           fbRefreshToken: authUser.refreshToken || undefined,
           client_id: clientId,
+          consent_id: consentId || undefined,
           redirect_uri: redirectUri,
           response_type: responseType,
           code_challenge: codeChallenge,
@@ -267,7 +261,6 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
           state,
           scope,
           resource: resource || undefined,
-          consent_id: consentId || undefined,
         }),
       });
       const data = (await res.json()) as {
@@ -285,59 +278,42 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
       setErrorText(err instanceof Error ? err.message : 'Failed to complete authorization.');
       setSubmitting(false);
     }
-  }, [
-    authUser,
-    clientId,
-    codeChallenge,
-    codeChallengeMethod,
-    conditionsAccepted,
-    consentId,
-    isPreviewMode,
-    redirectUri,
-    requiresConditionAgreement,
-    resource,
-    responseType,
-    scope,
-    state,
-    submitting,
-    validation,
-  ]);
+  };
 
-  const handleDeny = useCallback(() => {
-    if (isPreviewMode) {
-      setPreviewNotice('Preview mode: Deny action simulated cleanly.');
+  const handleDeny = () => {
+    if (isPreviewMode && !hasClientOAuthParams) {
+      setPreviewNotice('Preview mode: Cancel/Deny clicked.');
       return;
     }
     if (!validation || !redirectUri) return;
     try {
       const target = new URL(redirectUri);
       target.searchParams.set('error', 'access_denied');
-      target.searchParams.set('error_description', 'User denied access to Cortex MCP.');
+      target.searchParams.set('error_description', 'User denied access.');
       if (state) target.searchParams.set('state', state);
       window.location.assign(target.toString());
     } catch {
       window.location.assign('/');
     }
-  }, [isPreviewMode, redirectUri, state, validation]);
+  };
 
-  // Listen for sandboxed custom HTML consent postMessage triggers ONLY from our iframeRef
+  // Verified postMessage bridge for sandboxed custom HTML consent templates
   useEffect(() => {
-    if (customBranding?.designMode !== 'custom_html') return;
     const onMessage = (event: MessageEvent) => {
       if (!iframeRef.current?.contentWindow || event.source !== iframeRef.current.contentWindow) {
         return;
       }
-      const msg = event.data as { type?: unknown } | null;
-      if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'cortex-oauth-approve') {
+      const payload = event.data as { type?: string; action?: string } | null;
+      if (!payload || payload.type !== 'cortex-consent-action') return;
+      if (payload.action === 'approve') {
         void handleApprove();
-      } else if (msg.type === 'cortex-oauth-deny') {
+      } else if (payload.action === 'deny') {
         handleDeny();
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [customBranding?.designMode, handleApprove, handleDeny]);
+  });
 
   const copyValue = (key: string, value: string) => {
     void navigator.clipboard.writeText(value);
@@ -345,57 +321,41 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
     setTimeout(() => setCopiedKey(null), 1500);
   };
 
-  const displayScopes = customBranding?.scopes?.length
-    ? customBranding.scopes
-    : validation?.scopes?.length
-      ? validation.scopes
-      : ['mcp:tools', 'mcp:apps', 'mcp:terminal'];
+  const displayScopes = validation?.scopes?.length
+    ? validation.scopes
+    : customPage?.scopes?.length
+      ? customPage.scopes
+      : scope.split(/\s+/).filter(Boolean);
 
-  const safeLogoUrl = sanitizeImageSrc(customBranding?.logoUrl);
-  const safeTermsUrl = sanitizeHttpUrl(customBranding?.termsUrl);
-  const safePrivacyUrl = sanitizeHttpUrl(customBranding?.privacyUrl);
-  const accentColor = customBranding?.accentColor || '#7C68EE';
+  const effectiveRedirectHost = validation?.redirectHost || 'mcp-client.example/callback';
+  const accentColor = customPage?.accentColor || '#7C68EE';
+
+  const cardSurfaceClass = useMemo(() => {
+    if (!customPage) {
+      return 'border-slate-200/90 bg-white dark:border-slate-800 dark:bg-[#111827]';
+    }
+    if (customPage.themeMode === 'dark') {
+      return 'border-slate-800 bg-[#0F172A] text-slate-100';
+    }
+    if (customPage.themeMode === 'indigo') {
+      return 'border-indigo-900/60 bg-gradient-to-b from-[#17153B] to-[#0F172A] text-slate-100';
+    }
+    return 'border-slate-200/90 bg-white text-slate-900';
+  }, [customPage]);
+
+  const isCustomDark = customPage?.themeMode === 'dark' || customPage?.themeMode === 'indigo';
 
   const interpolatedCustomHtml = useMemo(() => {
-    if (customBranding?.designMode !== 'custom_html' || !customBranding.customHtml) return '';
-    const conditionsList = customBranding.conditions ?? [];
-    const conditionsHtml =
-      conditionsList.length > 0
-        ? `<ul class="conditions">${conditionsList.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}</ul>`
-        : '';
-    const logoImg = safeLogoUrl
-      ? `<img src="${escapeHtml(safeLogoUrl)}" alt="${escapeHtml(customBranding.name)}" />`
-      : '';
-    return customBranding.customHtml
-      .replaceAll('{{APP_NAME}}', escapeHtml(customBranding.name || validation?.clientName || 'MCP Client'))
-      .replaceAll('{{TAGLINE}}', escapeHtml(customBranding.tagline || 'OAuth 2.1 PKCE Consent'))
-      .replaceAll('{{APP_DESCRIPTION}}', escapeHtml(customBranding.description || ''))
-      .replaceAll('{{LOGO_URL}}', escapeHtml(safeLogoUrl))
-      .replaceAll('{{LOGO_IMG}}', logoImg)
-      .replaceAll('{{ACCENT_COLOR}}', escapeHtml(accentColor))
-      .replaceAll('{{REDIRECT_HOST}}', escapeHtml(validation?.redirectHost || 'client.mcp'))
-      .replaceAll('{{SCOPES}}', escapeHtml(displayScopes.join(', ')))
-      .replaceAll('{{CONDITIONS_HTML}}', conditionsHtml)
-      .replaceAll('{{USER_EMAIL}}', escapeHtml(authUser?.email || 'Not signed in'))
-      .replaceAll('{{USER_NAME}}', escapeHtml(authUser?.displayName || authUser?.email || 'Guest'))
-      .replaceAll('{{CONSENT_ID}}', escapeHtml(customBranding.id))
-      .replaceAll('{{APPROVE_LABEL}}', escapeHtml(customBranding.approveLabel || 'Allow Access'))
-      .replaceAll('{{DENY_LABEL}}', escapeHtml(customBranding.denyLabel || 'Deny'));
-  }, [accentColor, authUser, customBranding, displayScopes, safeLogoUrl, validation]);
-
-  const shellSurfaceClass =
-    customBranding?.themeMode === 'dark'
-      ? 'bg-[#070B12] text-slate-100'
-      : customBranding?.themeMode === 'light'
-        ? 'bg-[#F8FAFC] text-slate-900'
-        : 'cortex-oauth-shell bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]';
-
-  const cardSurfaceClass =
-    customBranding?.themeMode === 'dark'
-      ? 'border-slate-800 bg-[#0F172A] text-slate-100'
-      : customBranding?.themeMode === 'light'
-        ? 'border-slate-200 bg-white text-slate-900'
-        : 'cortex-oauth-card border-slate-200/90 bg-white dark:border-slate-800 dark:bg-[#111827]';
+    if (!customPage || customPage.designMode !== 'custom_html' || !customPage.customHtml) {
+      return '';
+    }
+    return interpolateConsentHtml(customPage.customHtml, customPage, {
+      scopes: displayScopes,
+      redirectHost: effectiveRedirectHost,
+      userEmail: authUser?.email || 'user@example.com',
+      userName: authUser?.displayName || 'Signed-in User',
+    });
+  }, [authUser, customPage, displayScopes, effectiveRedirectHost]);
 
   const renderProviderCard = (provider: OAuthProviderId) => {
     const info = provider === 'github' ? providerStatus?.github : providerStatus?.vercel;
@@ -563,40 +523,48 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
     );
   };
 
+  const showConsentCard = hasClientOAuthParams || isPreviewMode || Boolean(customPage);
+  const canSubmitApproval = Boolean(
+    (validation && authUser) || (isPreviewMode && !hasClientOAuthParams),
+  );
+  const needsConditionsCheck = Boolean(
+    customPage && customPage.conditions.length > 0 && customPage.requireConditionsCheck,
+  );
+
   return (
-    <div className={`flex min-h-dvh w-full items-center justify-center p-4 ${shellSurfaceClass}`}>
-      <div className={`w-full max-w-xl rounded-2xl border p-5 sm:p-6 shadow-[0_24px_60px_rgba(15,23,42,0.1)] ${cardSurfaceClass}`}>
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
-          <div className="flex items-center gap-3">
-            {safeLogoUrl ? (
+    <div className="flex min-h-dvh w-full items-center justify-center bg-gradient-to-br from-[#EFEAF9] via-[#F5F5F7] to-[#EAE7F5] p-4 dark:from-[#080B12] dark:via-[#0B0F17] dark:to-[#0E1120]">
+      <div className={`w-full max-w-xl rounded-2xl border p-5 sm:p-6 shadow-[0_24px_60px_rgba(15,23,42,0.12)] ${cardSurfaceClass}`}>
+        {/* Top Branded Header */}
+        <div className={`flex items-center justify-between gap-3 border-b pb-4 ${isCustomDark ? 'border-slate-800' : 'border-slate-100 dark:border-slate-800'}`}>
+          <div className="flex min-w-0 items-center gap-3">
+            {customPage?.logoUrl ? (
               <img
-                src={safeLogoUrl}
-                alt={customBranding?.name || 'App logo'}
-                className="h-8 w-8 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
+                src={customPage.logoUrl}
+                alt={customPage.name}
+                className="h-9 w-9 shrink-0 rounded-xl border border-slate-200/80 bg-white object-contain p-0.5 dark:border-slate-700"
               />
             ) : (
               <CortexLogoMark size={28} />
             )}
-            <div>
-              <div className="font-display text-sm sm:text-base font-semibold text-slate-900 dark:text-white">
-                {customBranding?.name || 'OAuth 2.0 Authorization Center'}
+            <div className="min-w-0">
+              <div className="truncate font-display text-sm sm:text-base font-semibold">
+                {customPage ? customPage.name : 'OAuth 2.0 Authorization Center'}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                <span>{customBranding?.tagline || 'Authorization Code Flow'}</span>
+              <div className={`flex flex-wrap items-center gap-1.5 text-[11px] ${isCustomDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                <span>{customPage?.tagline || 'Authorization Code Flow'}</span>
                 <span>·</span>
-                <span className="font-mono" style={{ color: accentColor }}>
-                  PKCE S256
-                </span>
-                <span>·</span>
-                <span>Powered by Cortex &amp; Firebase</span>
+                <span className="font-mono" style={{ color: accentColor }}>PKCE S256</span>
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <a
               href="/"
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                isCustomDark
+                  ? 'border-slate-700 text-slate-300 hover:bg-slate-800'
+                  : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
             >
               <ArrowLeft className="h-3 w-3" />
               <span>Workspace</span>
@@ -605,25 +573,35 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
           </div>
         </div>
 
-        {/* Account Banner */}
+        {/* Account Banner (always kept trusted outside custom HTML sandboxes) */}
         <div className="mt-4">
           {!authUser ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50/80 p-3.5 dark:border-slate-700 dark:bg-slate-900/50">
-              <div className="text-xs text-slate-600 dark:text-slate-300">
-                Sign in with Google to bind OAuth connections and authorize PKCE MCP access to your Firebase account.
+            <div className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed p-3.5 ${
+              isCustomDark
+                ? 'border-slate-700 bg-slate-900/60 text-slate-300'
+                : 'border-slate-300 bg-slate-50/80 text-slate-600 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-300'
+            }`}>
+              <div className="text-xs">
+                Sign in with Google via Firebase Authentication to authorize{' '}
+                <strong>{customPage?.name || validation?.clientName || 'your MCP client'}</strong>.
               </div>
               <button
                 type="button"
                 disabled={authLoading}
                 onClick={() => void onSignIn()}
-                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-3.5 py-2 text-xs font-medium text-white shadow-xs hover:bg-slate-800 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE] dark:hover:bg-[#6B56E6]"
+                style={{ backgroundColor: accentColor }}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium text-white shadow-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
                 <LogIn className="h-3.5 w-3.5" />
                 <span>{authLoading ? 'Signing in...' : 'Sign in with Google'}</span>
               </button>
             </div>
           ) : (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+            <div className={`flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 ${
+              isCustomDark
+                ? 'border-slate-800 bg-slate-900/60'
+                : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/60'
+            }`}>
               <div className="flex min-w-0 items-center gap-2.5">
                 {authUser.photoURL ? (
                   <img
@@ -638,16 +616,20 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                   </span>
                 )}
                 <div className="min-w-0 text-xs">
-                  <div className="truncate font-semibold text-slate-900 dark:text-white">
-                    {authUser.displayName || 'Signed in'}
+                  <div className="truncate font-semibold">{authUser.displayName || 'Signed in'}</div>
+                  <div className={`truncate text-[11px] ${isCustomDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                    {authUser.email}
                   </div>
-                  <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">{authUser.email}</div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => void onSignOut()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 cursor-pointer dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                  isCustomDark
+                    ? 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                }`}
               >
                 <LogOut className="h-3 w-3" />
                 <span>Switch</span>
@@ -656,8 +638,8 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
           )}
         </div>
 
-        {/* Third-Party Provider OAuth 2.0 + PKCE Popup Connections (hidden during branded consent preview unless needed) */}
-        {!customBranding && (
+        {/* Provider OAuth cards (shown for standard Cortex dashboard / no custom consent_id) */}
+        {!customPage && !consentId && (
           <div className="mt-5 space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -690,20 +672,14 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
           </div>
         )}
 
-        {/* External MCP Client Authorization Consent */}
-        {hasClientOAuthParams && (
-          <div className="mt-5 border-t border-slate-100 pt-5 dark:border-slate-800">
-            {previewNotice && (
-              <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
-                {previewNotice}
+        {/* OAuth PKCE Consent Flow (Default or Custom Branded / Custom HTML) */}
+        {showConsentCard && (
+          <div className={`mt-5 border-t pt-5 ${isCustomDark ? 'border-slate-800' : 'border-slate-100 dark:border-slate-800'}`}>
+            {loadingCustomPage || validating ? (
+              <div className={`py-6 text-center text-xs ${isCustomDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                Verifying PKCE S256 challenge and loading consent configuration...
               </div>
-            )}
-
-            {validating ? (
-              <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                Verifying external MCP client registration and PKCE S256 challenge...
-              </div>
-            ) : !validation ? (
+            ) : hasClientOAuthParams && !validation ? (
               <div className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-xs text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                 <div className="space-y-1">
@@ -711,38 +687,73 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                   <p className="leading-relaxed">{errorText || 'Missing or invalid OAuth parameters.'}</p>
                 </div>
               </div>
-            ) : customBranding?.designMode === 'custom_html' && interpolatedCustomHtml ? (
-              <div className="space-y-3">
+            ) : customPage?.designMode === 'custom_html' && interpolatedCustomHtml ? (
+              <div className="space-y-4">
+                {isPreviewMode && !hasClientOAuthParams && (
+                  <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-xs text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span>Preview Mode · Sandboxed custom HTML template (PKCE {codeChallengeMethod || 'S256'})</span>
+                  </div>
+                )}
+
                 <iframe
                   ref={iframeRef}
-                  title={`${customBranding.name} Consent`}
                   sandbox="allow-scripts"
                   srcDoc={interpolatedCustomHtml}
-                  className="h-[460px] w-full rounded-xl border border-slate-200 bg-white dark:border-slate-800"
+                  title={`Custom PKCE Consent - ${customPage.name}`}
+                  className="min-h-[340px] w-full rounded-xl border border-slate-200 bg-white dark:border-slate-800"
                 />
+
+                {customPage.conditions.length > 0 && customPage.requireConditionsCheck && (
+                  <label className={`flex items-start gap-2.5 rounded-xl border p-3 text-xs cursor-pointer ${
+                    isCustomDark
+                      ? 'border-slate-800 bg-slate-900/60 text-slate-200'
+                      : 'border-slate-200 bg-slate-50/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-200'
+                  }`}>
+                    <input
+                      type="checkbox"
+                      checked={conditionsAccepted}
+                      onChange={(e) => setConditionsAccepted(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300"
+                    />
+                    <span>I have read and agree to the authorization conditions above.</span>
+                  </label>
+                )}
+
+                {previewNotice && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    {previewNotice}
+                  </div>
+                )}
+
                 {errorText && (
                   <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2.5 text-xs text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/30 dark:text-rose-200">
                     {errorText}
                   </div>
                 )}
-                {(authUser || isPreviewMode) && (
+
+                {canSubmitApproval && (
                   <div className="flex flex-col-reverse sm:flex-row gap-2.5">
                     <button
                       type="button"
                       disabled={submitting}
                       onClick={handleDeny}
-                      className="inline-flex min-h-[40px] flex-1 items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className={`inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl border px-4 py-2 text-xs font-medium disabled:opacity-50 cursor-pointer ${
+                        isCustomDark
+                          ? 'border-slate-700 text-slate-200 hover:bg-slate-800'
+                          : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
                     >
-                      {customBranding.denyLabel || 'Deny'}
+                      {customPage.denyLabel || 'Deny'}
                     </button>
                     <button
                       type="button"
-                      disabled={submitting}
+                      disabled={submitting || (needsConditionsCheck && !conditionsAccepted)}
                       onClick={() => void handleApprove()}
                       style={{ backgroundColor: accentColor }}
-                      className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white shadow-sm hover:opacity-95 disabled:opacity-50 cursor-pointer"
+                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white shadow-sm hover:opacity-90 disabled:opacity-50 cursor-pointer"
                     >
-                      <span>{submitting ? 'Authorizing...' : customBranding.approveLabel || 'Allow Access'}</span>
+                      <span>{submitting ? 'Authorizing...' : customPage.approveLabel || 'Allow Access'}</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -750,26 +761,45 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
               </div>
             ) : (
               <div className="space-y-4">
+                {isPreviewMode && !hasClientOAuthParams && (
+                  <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-xs text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-200">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span>Consent Page Preview · Powered by Firebase Auth + Cortex PKCE SDK</span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                      Authorize {customBranding?.name || validation.clientName}
+                    <h2 className="font-display text-base font-semibold">
+                      Authorize {customPage?.name || validation?.clientName || 'MCP Client'}
                     </h2>
-                    <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                      {customBranding?.description || 'Grant access to your Cortex MCP server and return to'}{' '}
-                      <span className="font-mono text-slate-700 dark:text-slate-200">
-                        {validation.redirectHost}
-                      </span>
+                    <p className={`mt-0.5 text-xs leading-relaxed ${isCustomDark ? 'text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                      {customPage?.description || (
+                        <>
+                          Grant access and return to{' '}
+                          <span className="font-mono font-medium">{effectiveRedirectHost}</span>
+                        </>
+                      )}
                     </p>
+                    {customPage && (
+                      <p className={`mt-1 text-[11px] ${isCustomDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                        Callback host: <span className="font-mono">{effectiveRedirectHost}</span>
+                      </p>
+                    )}
                   </div>
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-mono text-[10.5px] text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-300">
                     PKCE {codeChallengeMethod || 'S256'} Verified
                   </div>
                 </div>
 
-                <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                {/* Scopes Box */}
+                <div className={`space-y-2 rounded-xl border p-3.5 ${
+                  isCustomDark
+                    ? 'border-slate-800 bg-slate-900/50'
+                    : 'border-slate-200/80 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/50'
+                }`}>
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    Requested MCP Scopes
+                    Requested Permissions &amp; Scopes
                   </div>
                   <div className="space-y-2 pt-1">
                     {displayScopes.map((sc) => {
@@ -782,10 +812,8 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                         <div key={sc} className="flex items-start gap-2.5">
                           <div className="mt-0.5 shrink-0">{info.icon}</div>
                           <div className="min-w-0">
-                            <div className="text-xs font-medium text-slate-800 dark:text-slate-100">
-                              {info.title}
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            <div className="text-xs font-medium">{info.title}</div>
+                            <div className={`text-[11px] ${isCustomDark ? 'text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}>
                               {info.detail}
                             </div>
                           </div>
@@ -795,45 +823,38 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                   </div>
                 </div>
 
-                {customBranding && customBranding.conditions.length > 0 && (
-                  <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                {/* Custom Conditions Box */}
+                {customPage && customPage.conditions.length > 0 && (
+                  <div className={`space-y-2.5 rounded-xl border p-3.5 ${
+                    isCustomDark
+                      ? 'border-slate-800 bg-slate-900/50'
+                      : 'border-slate-200/80 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/50'
+                  }`}>
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                      Access Conditions
+                      Authorization Conditions
                     </div>
-                    <ul className="list-disc space-y-1 pl-4 text-xs text-slate-600 dark:text-slate-300">
-                      {customBranding.conditions.map((cond, idx) => (
-                        <li key={idx}>{cond}</li>
+                    <ul className={`list-disc space-y-1 pl-4 text-xs ${isCustomDark ? 'text-slate-300' : 'text-slate-600 dark:text-slate-300'}`}>
+                      {customPage.conditions.map((cond, idx) => (
+                        <li key={`${idx}-${cond.slice(0, 12)}`}>{cond}</li>
                       ))}
                     </ul>
-                    {customBranding.requireConditionsCheck && (
-                      <label className="mt-2 flex items-center gap-2 pt-1 text-xs font-medium text-slate-800 cursor-pointer dark:text-slate-200">
+                    {customPage.requireConditionsCheck && (
+                      <label className="flex items-start gap-2 pt-1 text-xs cursor-pointer">
                         <input
                           type="checkbox"
                           checked={conditionsAccepted}
                           onChange={(e) => setConditionsAccepted(e.target.checked)}
-                          className="h-4 w-4 accent-[#7C68EE]"
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300"
                         />
-                        <span>I agree to these access conditions</span>
+                        <span>I agree to the conditions listed above.</span>
                       </label>
                     )}
                   </div>
                 )}
 
-                {(safeTermsUrl || safePrivacyUrl || customBranding?.footerNote) && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>{customBranding?.footerNote}</span>
-                    <div className="flex items-center gap-3">
-                      {safeTermsUrl && (
-                        <a href={safeTermsUrl} target="_blank" rel="noreferrer" className="underline hover:text-slate-800 dark:hover:text-slate-200">
-                          Terms
-                        </a>
-                      )}
-                      {safePrivacyUrl && (
-                        <a href={safePrivacyUrl} target="_blank" rel="noreferrer" className="underline hover:text-slate-800 dark:hover:text-slate-200">
-                          Privacy
-                        </a>
-                      )}
-                    </div>
+                {previewNotice && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    {previewNotice}
                   </div>
                 )}
 
@@ -843,30 +864,50 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
                   </div>
                 )}
 
-                {(authUser || isPreviewMode) && (
+                {canSubmitApproval && (
                   <div className="flex flex-col-reverse sm:flex-row gap-2.5">
                     <button
                       type="button"
                       disabled={submitting}
                       onClick={handleDeny}
-                      className="inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      className={`inline-flex min-h-[44px] flex-1 items-center justify-center rounded-xl border px-4 py-2 text-xs font-medium disabled:opacity-50 cursor-pointer ${
+                        isCustomDark
+                          ? 'border-slate-700 text-slate-200 hover:bg-slate-800'
+                          : 'border-slate-200 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
                     >
-                      {customBranding?.denyLabel || 'Deny'}
+                      {customPage?.denyLabel || 'Deny'}
                     </button>
                     <button
                       type="button"
-                      disabled={submitting || (requiresConditionAgreement && !conditionsAccepted)}
+                      disabled={submitting || (needsConditionsCheck && !conditionsAccepted)}
                       onClick={() => void handleApprove()}
-                      style={customBranding ? { backgroundColor: accentColor } : undefined}
-                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#111827] px-4 py-2 text-xs font-medium text-white shadow-sm hover:opacity-95 disabled:opacity-50 cursor-pointer dark:bg-[#7C68EE]"
+                      style={{ backgroundColor: accentColor }}
+                      className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium text-white shadow-sm hover:opacity-90 disabled:opacity-50 cursor-pointer"
                     >
-                      <span>
-                        {submitting
-                          ? 'Authorizing...'
-                          : customBranding?.approveLabel || 'Allow Access'}
-                      </span>
+                      <span>{submitting ? 'Authorizing...' : customPage?.approveLabel || 'Allow Access'}</span>
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
+                  </div>
+                )}
+
+                {(customPage?.termsUrl || customPage?.privacyUrl || customPage?.footerNote) && (
+                  <div className={`flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-[11px] ${
+                    isCustomDark ? 'border-slate-800 text-slate-400' : 'border-slate-100 text-slate-500 dark:border-slate-800 dark:text-slate-400'
+                  }`}>
+                    <span>{customPage.footerNote || 'Secured by Firebase Auth + Cortex PKCE SDK'}</span>
+                    <div className="flex items-center gap-3">
+                      {customPage.termsUrl && (
+                        <a href={customPage.termsUrl} target="_blank" rel="noreferrer" className="underline hover:opacity-80">
+                          Terms
+                        </a>
+                      )}
+                      {customPage.privacyUrl && (
+                        <a href={customPage.privacyUrl} target="_blank" rel="noreferrer" className="underline hover:opacity-80">
+                          Privacy
+                        </a>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

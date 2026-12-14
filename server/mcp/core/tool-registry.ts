@@ -24,7 +24,6 @@ import {
   getConnectedProviderTokenAsync,
   getConnectedVercelCredentialsAsync,
   pushAppToGithubReal,
-  recoverOrValidateProviderToken,
 } from '../provider-oauth.ts';
 import {
   checkRateLimit,
@@ -937,14 +936,6 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
   tool('get_available_tools', 'workflow_orchestration', 'List registered MCP tools filtered optionally by module or permission level.', {
     module: { type: 'string' },
   }),
-  tool('get_agent_runtime_context', 'agent_intelligence', 'Return read-only capabilities, protocol, modules, permission classes, and connected agent identity. Cortex provides execution; the connected AI provides reasoning.', {}),
-  tool('inspect_tool_contract', 'agent_intelligence', 'Inspect the exact input schema and permission contract for a registered Cortex tool before execution.', {
-    tool_name: { type: 'string', description: 'Exact registered Cortex tool name.' },
-  }, { required: ['tool_name'] }),
-  tool('validate_tool_arguments', 'agent_intelligence', 'Validate proposed arguments against a registered Cortex tool schema without executing it.', {
-    tool_name: { type: 'string', description: 'Exact registered Cortex tool name.' },
-    arguments: { type: 'object', description: 'Arguments to validate.' },
-  }, { required: ['tool_name', 'arguments'] }),
   tool('plan_workflow', 'workflow_orchestration', 'Generate a dry-run step-by-step execution plan for a named or custom workflow.', {
     workflow_name: {
       type: 'string',
@@ -1021,106 +1012,6 @@ function wrapLegacy(payload: unknown, isError = false): CoreToolMcpOutput {
 
 function getAppIdArg(args: Record<string, unknown>): string {
   return String(args.project_id ?? args.appId ?? '').trim();
-}
-
-function validateToolArgs(value: unknown, schema: Record<string, unknown>, path: string, errors: string[]): void {
-  const expected = typeof schema.type === 'string' ? schema.type : undefined;
-  const actual = Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value;
-  if (expected && expected !== actual && !(expected === 'integer' && typeof value === 'number' && Number.isInteger(value))) {
-    errors.push(`${path}: expected ${expected}, received ${actual}`);
-    return;
-  }
-  if (typeof value === 'string') {
-    if (typeof schema.minLength === 'number' && value.length < schema.minLength) errors.push(`${path}: shorter than minimum length`);
-    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) errors.push(`${path}: longer than maximum length`);
-    if (typeof schema.pattern === 'string') { try { if (!new RegExp(schema.pattern).test(value)) errors.push(`${path}: pattern mismatch`); } catch { /* invalid schema pattern: skip */ } }
-  }
-  if (typeof value === 'number') {
-    if (typeof schema.minimum === 'number' && value < schema.minimum) errors.push(`${path}: below minimum ${schema.minimum}`);
-    if (typeof schema.maximum === 'number' && value > schema.maximum) errors.push(`${path}: above maximum ${schema.maximum}`);
-    if (expected === 'integer' && !Number.isInteger(value)) errors.push(`${path}: must be an integer`);
-  }
-  if (Array.isArray(schema.enum) && !schema.enum.some((item) => Object.is(item, value))) errors.push(`${path}: value is not an allowed enum member`);
-  if (expected === 'object' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const objectValue = value as Record<string, unknown>;
-    const props = (schema.properties && typeof schema.properties === 'object' ? schema.properties : {}) as Record<string, Record<string, unknown>>;
-    const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : [];
-    for (const key of required) if (!(key in objectValue)) errors.push(`${path}.${key}: required field missing`);
-    for (const [key, child] of Object.entries(objectValue)) if (props[key]) validateToolArgs(child, props[key], `${path}.${key}`, errors);
-  }
-}
-
-function extractProviderHttpStatus(err: unknown): number | undefined {
-  const s = (err as { status?: unknown })?.status;
-  return typeof s === 'number' && Number.isFinite(s) ? s : undefined;
-}
-
-function isPotentialProviderAuthError(err: unknown): boolean {
-  const status = extractProviderHttpStatus(err);
-  if (typeof status === 'number') {
-    return status === 401;
-  }
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /\b401\b|bad credentials|token expired|invalid token|requires authentication|unauthorized/i.test(msg);
-}
-
-function isAuthInvalidatedError(err: unknown): boolean {
-  return Boolean((err as { authInvalidated?: boolean })?.authInvalidated);
-}
-
-async function runGitHubWithAutoRecovery<T>(
-  initialToken: string,
-  opCtx: { req?: Request; uid: string; fbIdToken: string | null; clientSessionId?: string },
-  fn: (token: string) => Promise<T>,
-): Promise<T> {
-  try {
-    return await fn(initialToken);
-  } catch (err) {
-    if (!isPotentialProviderAuthError(err)) throw err;
-    const msg = err instanceof Error ? err.message : 'GitHub API error';
-    const rec = await recoverOrValidateProviderToken('github', {
-      ...opCtx,
-      failedToken: initialToken,
-      httpStatus: extractProviderHttpStatus(err),
-      reason: msg,
-    });
-    if (rec.recovered && rec.token) {
-      return await fn(rec.token);
-    }
-    if (rec.invalidated && err instanceof Error) {
-      (err as Error & { authInvalidated?: boolean }).authInvalidated = true;
-    }
-    throw err;
-  }
-}
-
-async function runVercelWithAutoRecovery<T>(
-  initialCreds: { accessToken: string; teamId?: string },
-  opCtx: { req?: Request; uid: string; fbIdToken: string | null; clientSessionId?: string },
-  fn: (creds: { accessToken: string; teamId?: string }) => Promise<T>,
-): Promise<T> {
-  try {
-    return await fn(initialCreds);
-  } catch (err) {
-    if (!isPotentialProviderAuthError(err)) throw err;
-    const msg = err instanceof Error ? err.message : 'Vercel API error';
-    const rec = await recoverOrValidateProviderToken('vercel', {
-      ...opCtx,
-      failedToken: initialCreds.accessToken,
-      httpStatus: extractProviderHttpStatus(err),
-      reason: msg,
-    });
-    if (rec.recovered && rec.token) {
-      return await fn({
-        accessToken: rec.token,
-        teamId: rec.teamId ?? initialCreds.teamId,
-      });
-    }
-    if (rec.invalidated && err instanceof Error) {
-      (err as Error & { authInvalidated?: boolean }).authInvalidated = true;
-    }
-    throw err;
-  }
 }
 
 export async function executeCortexCoreTool(
@@ -1516,16 +1407,11 @@ export async function executeCortexCoreTool(
           );
         }
         try {
-          const deployed = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) =>
-              deployAppToVercelReal(
-                creds.accessToken,
-                found,
-                args.projectName ? String(args.projectName) : undefined,
-                creds.teamId,
-              ),
+          const deployed = await deployAppToVercelReal(
+            vercelToken,
+            found,
+            args.projectName ? String(args.projectName) : undefined,
+            vercelCreds?.teamId,
           );
           recordAuditEvent(uid, 'deploy.production', found.name, 'success', {
             environment: 'production',
@@ -1538,23 +1424,6 @@ export async function executeCortexCoreTool(
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
-          if (isAuthInvalidatedError(err)) {
-            return finishOk(
-              `deploy_to_vercel requires Vercel reconnect`,
-              wrapLegacy(
-                {
-                  ok: false,
-                  error: 'vercel_not_connected',
-                  authRequired: true,
-                  provider: 'vercel',
-                  authorizePage: origin ? `${origin}/oauth/authorize` : '/oauth/authorize',
-                  message: `${msg}. Please reconnect Vercel in Cortex MCP Hub.`,
-                },
-                true,
-              ),
-              { appId: found.id, appName: found.name, detail: msg },
-            );
-          }
           return finishOk(
             `deploy_to_vercel failed for "${found.name}"`,
             wrapLegacy({ ok: false, error: msg }, true),
@@ -1598,16 +1467,11 @@ export async function executeCortexCoreTool(
         }
         const visibility = args.visibility === 'private' ? 'private' : 'public';
         try {
-          const pushed = await runGitHubWithAutoRecovery(
+          const pushed = await pushAppToGithubReal(
             githubToken,
-            { req, uid, fbIdToken, clientSessionId },
-            (tok) =>
-              pushAppToGithubReal(
-                tok,
-                found,
-                args.repositoryName ? String(args.repositoryName) : undefined,
-                visibility,
-              ),
+            found,
+            args.repositoryName ? String(args.repositoryName) : undefined,
+            visibility,
           );
           recordAuditEvent(uid, 'github.pushed', found.name, 'success', { detail: pushed.repoUrl });
           return finishOk(
@@ -1617,23 +1481,6 @@ export async function executeCortexCoreTool(
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
-          if (isAuthInvalidatedError(err)) {
-            return finishOk(
-              `push_to_github requires GitHub reconnect`,
-              wrapLegacy(
-                {
-                  ok: false,
-                  error: 'github_not_connected',
-                  authRequired: true,
-                  provider: 'github',
-                  authorizePage: origin ? `${origin}/oauth/authorize` : '/oauth/authorize',
-                  message: `${msg}. Please reconnect GitHub in Cortex MCP Hub.`,
-                },
-                true,
-              ),
-              { appId: found.id, appName: found.name, detail: msg },
-            );
-          }
           return finishOk(
             `push_to_github failed for "${found.name}"`,
             wrapLegacy({ ok: false, error: msg }, true),
@@ -2084,17 +1931,12 @@ export async function executeCortexCoreTool(
           if (!githubToken) {
             return trackAndFail('GITHUB_NOT_CONNECTED', 'Connect GitHub OAuth before importing a repository.', 'authentication');
           }
-          const pulled = await runGitHubWithAutoRecovery(
-            githubToken,
-            { req, uid, fbIdToken, clientSessionId },
-            (tok) =>
-              ghPullOrImportRepository({
-                token: tok,
-                ownerRepo,
-                branch: args.branch ? String(args.branch) : undefined,
-                maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
-              }),
-          );
+          const pulled = await ghPullOrImportRepository({
+            token: githubToken,
+            ownerRepo,
+            branch: args.branch ? String(args.branch) : undefined,
+            maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
+          });
           filesMap = pulled.files;
           importedFrom = `github:${ownerRepo}@${pulled.branch}`;
           pullMeta = {
@@ -2577,20 +2419,15 @@ export async function executeCortexCoreTool(
             .toLowerCase()
             .replace(/[^a-z0-9-]+/g, '-')
             .replace(/^-+|-+$/g, '') || found.id;
-        const sync = await runVercelWithAutoRecovery(
-          { accessToken: token, teamId: vercelCreds?.teamId },
-          { req, uid, fbIdToken, clientSessionId },
-          (creds) =>
-            syncProjectEnvToVercel({
-              uid,
-              projectId: found.id,
-              vercelToken: creds.accessToken,
-              vercelProjectNameOrId: targetProject,
-              scope,
-              teamId: creds.teamId,
-              keys: Array.isArray(args.keys) ? args.keys.map(String) : undefined,
-            }),
-        );
+        const sync = await syncProjectEnvToVercel({
+          uid,
+          projectId: found.id,
+          vercelToken: token,
+          vercelProjectNameOrId: targetProject,
+          scope,
+          teamId: vercelCreds?.teamId,
+          keys: Array.isArray(args.keys) ? args.keys.map(String) : undefined,
+        });
         return finishOk(
           `Synced ${sync.synced.length} env variable(s) to Vercel`,
           wrapStructured(
@@ -2667,152 +2504,142 @@ export async function executeCortexCoreTool(
           return trackAndFail('GITHUB_NOT_CONNECTED', 'Connect your GitHub account via OAuth 2.0 + PKCE first.', 'authentication');
         }
         try {
-          return await runGitHubWithAutoRecovery(
-            githubToken,
-            { req, uid, fbIdToken, clientSessionId },
-            async (tok) => {
-              if (name === 'list_repositories') {
-                const repos = await ghListRepositories(tok, Number(args.limit ?? 30));
-                return finishOk(`Listed ${repos.length} repositories`, wrapStructured(makeToolResult('success', `Listed ${repos.length} repositories.`, { operation_id: op.operation_id, data: { repositories: repos } })));
-              }
-              if (name === 'create_repository') {
-                const created = await ghCreateRepository(tok, String(args.name), {
-                  description: args.description ? String(args.description) : undefined,
-                  visibility: args.visibility === 'private' ? 'private' : 'public',
-                });
-                recordAuditEvent(uid, 'github.repo_created', String(created.full_name), 'success');
-                return finishOk(`Created repository ${created.full_name}`, wrapStructured(makeToolResult('success', `Created ${created.repo_url}`, { operation_id: op.operation_id, data: created })));
-              }
-              if (name === 'get_repository_status') {
-                const st = await ghGetRepositoryStatus(tok, String(args.owner_repo), args.branch ? String(args.branch) : undefined);
-                return finishOk(`Status for ${st.full_name}`, wrapStructured(makeToolResult('success', `Fetched status for ${st.full_name}`, { operation_id: op.operation_id, data: st })));
-              }
-              if (name === 'create_branch' || name === 'switch_branch') {
-                if (name === 'switch_branch') {
-                  const st = await ghGetRepositoryStatus(tok, String(args.owner_repo), String(args.branch));
-                  return finishOk(`Switched target branch to ${args.branch}`, wrapStructured(makeToolResult('success', `Verified branch ${args.branch} on ${args.owner_repo}`, { operation_id: op.operation_id, data: st })));
-                }
-                const br = await ghCreateBranch(tok, String(args.owner_repo), String(args.branch), args.from_branch ? String(args.from_branch) : undefined);
-                recordAuditEvent(uid, 'github.branch_created', `${args.owner_repo}:${args.branch}`, 'success');
-                return finishOk(`Created branch ${br.branch}`, wrapStructured(makeToolResult('success', `Created branch ${br.branch}`, { operation_id: op.operation_id, data: br })));
-              }
-              if (name === 'compare_commits') {
-                const cmp = await ghCompareCommits(tok, String(args.owner_repo), String(args.base), String(args.head));
-                return finishOk(`Compared ${args.base}...${args.head}`, wrapStructured(makeToolResult('success', `Compare ${cmp.status}`, { operation_id: op.operation_id, data: cmp })));
-              }
-              if (name === 'create_pull_request') {
-                const pr = await ghCreatePullRequest({
-                  token: tok,
-                  ownerRepo: String(args.owner_repo),
-                  title: String(args.title),
-                  head: String(args.head),
-                  base: args.base ? String(args.base) : undefined,
-                  body: args.body ? String(args.body) : undefined,
-                });
-                recordAuditEvent(uid, 'github.pr_created', `${args.owner_repo}#${pr.number}`, 'success');
-                return finishOk(`Created PR #${pr.number}`, wrapStructured(makeToolResult('success', `Opened PR #${pr.number}`, { operation_id: op.operation_id, data: pr })));
-              }
-              if (name === 'get_pull_request') {
-                const pr = await ghGetPullRequest(tok, String(args.owner_repo), Number(args.pull_number));
-                return finishOk(`Fetched PR #${pr.number}`, wrapStructured(makeToolResult('success', `PR #${pr.number}: ${pr.state}`, { operation_id: op.operation_id, data: pr })));
-              }
-              if (name === 'list_issues') {
-                const issues = await ghListIssues(tok, String(args.owner_repo), (args.state as 'open' | 'closed' | 'all') || 'open');
-                return finishOk(`Listed ${issues.length} issue(s)`, wrapStructured(makeToolResult('success', `Found ${issues.length} issue(s).`, { operation_id: op.operation_id, data: { issues } })));
-              }
-              if (name === 'get_ci_status') {
-                const ci = await ghGetCiStatus(tok, String(args.owner_repo), args.ref ? String(args.ref) : 'main');
-                return finishOk(`Fetched CI status for ${args.owner_repo}`, wrapStructured(makeToolResult('success', `Found ${ci.workflow_runs.length} workflow run(s).`, { operation_id: op.operation_id, data: ci })));
-              }
+          if (name === 'list_repositories') {
+            const repos = await ghListRepositories(githubToken, Number(args.limit ?? 30));
+            return finishOk(`Listed ${repos.length} repositories`, wrapStructured(makeToolResult('success', `Listed ${repos.length} repositories.`, { operation_id: op.operation_id, data: { repositories: repos } })));
+          }
+          if (name === 'create_repository') {
+            const created = await ghCreateRepository(githubToken, String(args.name), {
+              description: args.description ? String(args.description) : undefined,
+              visibility: args.visibility === 'private' ? 'private' : 'public',
+            });
+            recordAuditEvent(uid, 'github.repo_created', String(created.full_name), 'success');
+            return finishOk(`Created repository ${created.full_name}`, wrapStructured(makeToolResult('success', `Created ${created.repo_url}`, { operation_id: op.operation_id, data: created })));
+          }
+          if (name === 'get_repository_status') {
+            const st = await ghGetRepositoryStatus(githubToken, String(args.owner_repo), args.branch ? String(args.branch) : undefined);
+            return finishOk(`Status for ${st.full_name}`, wrapStructured(makeToolResult('success', `Fetched status for ${st.full_name}`, { operation_id: op.operation_id, data: st })));
+          }
+          if (name === 'create_branch' || name === 'switch_branch') {
+            if (name === 'switch_branch') {
+              const st = await ghGetRepositoryStatus(githubToken, String(args.owner_repo), String(args.branch));
+              return finishOk(`Switched target branch to ${args.branch}`, wrapStructured(makeToolResult('success', `Verified branch ${args.branch} on ${args.owner_repo}`, { operation_id: op.operation_id, data: st })));
+            }
+            const br = await ghCreateBranch(githubToken, String(args.owner_repo), String(args.branch), args.from_branch ? String(args.from_branch) : undefined);
+            recordAuditEvent(uid, 'github.branch_created', `${args.owner_repo}:${args.branch}`, 'success');
+            return finishOk(`Created branch ${br.branch}`, wrapStructured(makeToolResult('success', `Created branch ${br.branch}`, { operation_id: op.operation_id, data: br })));
+          }
+          if (name === 'compare_commits') {
+            const cmp = await ghCompareCommits(githubToken, String(args.owner_repo), String(args.base), String(args.head));
+            return finishOk(`Compared ${args.base}...${args.head}`, wrapStructured(makeToolResult('success', `Compare ${cmp.status}`, { operation_id: op.operation_id, data: cmp })));
+          }
+          if (name === 'create_pull_request') {
+            const pr = await ghCreatePullRequest({
+              token: githubToken,
+              ownerRepo: String(args.owner_repo),
+              title: String(args.title),
+              head: String(args.head),
+              base: args.base ? String(args.base) : undefined,
+              body: args.body ? String(args.body) : undefined,
+            });
+            recordAuditEvent(uid, 'github.pr_created', `${args.owner_repo}#${pr.number}`, 'success');
+            return finishOk(`Created PR #${pr.number}`, wrapStructured(makeToolResult('success', `Opened PR #${pr.number}`, { operation_id: op.operation_id, data: pr })));
+          }
+          if (name === 'get_pull_request') {
+            const pr = await ghGetPullRequest(githubToken, String(args.owner_repo), Number(args.pull_number));
+            return finishOk(`Fetched PR #${pr.number}`, wrapStructured(makeToolResult('success', `PR #${pr.number}: ${pr.state}`, { operation_id: op.operation_id, data: pr })));
+          }
+          if (name === 'list_issues') {
+            const issues = await ghListIssues(githubToken, String(args.owner_repo), (args.state as 'open' | 'closed' | 'all') || 'open');
+            return finishOk(`Listed ${issues.length} issue(s)`, wrapStructured(makeToolResult('success', `Found ${issues.length} issue(s).`, { operation_id: op.operation_id, data: { issues } })));
+          }
+          if (name === 'get_ci_status') {
+            const ci = await ghGetCiStatus(githubToken, String(args.owner_repo), args.ref ? String(args.ref) : 'main');
+            return finishOk(`Fetched CI status for ${args.owner_repo}`, wrapStructured(makeToolResult('success', `Found ${ci.workflow_runs.length} workflow run(s).`, { operation_id: op.operation_id, data: ci })));
+          }
 
-              // Project-bound GitHub operations
-              const appId = getAppIdArg(args);
-              const found = await deps.getApp(uid, appId, fbIdToken);
-              if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
+          // Project-bound GitHub operations
+          const appId = getAppIdArg(args);
+          const found = await deps.getApp(uid, appId, fbIdToken);
+          if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
 
-              if (name === 'get_git_diff') {
-                const diff = await ghGetGitDiffVsProject(tok, String(args.owner_repo), found, args.branch ? String(args.branch) : undefined);
-                return finishOk(`Git diff computed for ${args.owner_repo}`, wrapStructured(makeToolResult('success', `Git diff against ${diff.owner_repo}@${diff.branch}`, { operation_id: op.operation_id, data: diff })), { appId: found.id });
+          if (name === 'get_git_diff') {
+            const diff = await ghGetGitDiffVsProject(githubToken, String(args.owner_repo), found, args.branch ? String(args.branch) : undefined);
+            return finishOk(`Git diff computed for ${args.owner_repo}`, wrapStructured(makeToolResult('success', `Git diff against ${diff.owner_repo}@${diff.branch}`, { operation_id: op.operation_id, data: diff })), { appId: found.id });
+          }
+          if (name === 'commit_changes') {
+            const committed = await ghCommitAndPushChanges({
+              token: githubToken,
+              ownerRepo: String(args.owner_repo),
+              app: found,
+              branch: args.branch ? String(args.branch) : undefined,
+              commitMessage: String(args.message),
+              selectedPaths: Array.isArray(args.paths) ? args.paths.map(String) : undefined,
+            });
+            recordAuditEvent(uid, 'github.committed', `${committed.owner_repo}@${committed.branch}`, 'success');
+            return finishOk(`Committed ${committed.committed_files} file(s)`, wrapStructured(makeToolResult('success', `Committed ${committed.committed_files} file(s) to ${committed.owner_repo}.`, { operation_id: op.operation_id, data: committed })), { appId: found.id });
+          }
+          if (name === 'pull_changes') {
+            return withProjectLock(uid, found.id, async () => {
+              const latest = (await deps.getApp(uid, found.id, fbIdToken)) || found;
+              const pulled = await ghPullOrImportRepository({
+                token: githubToken,
+                ownerRepo: String(args.owner_repo),
+                branch: args.branch ? String(args.branch) : undefined,
+                maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
+              });
+              const mergedFiles: Record<string, string | WorkspaceFile> = { ...latest.files };
+              for (const [k, v] of Object.entries(pulled.files)) {
+                if (!isSensitiveSecretFile(k)) mergedFiles[k] = v;
               }
-              if (name === 'commit_changes') {
-                const committed = await ghCommitAndPushChanges({
-                  token: tok,
-                  ownerRepo: String(args.owner_repo),
-                  app: found,
-                  branch: args.branch ? String(args.branch) : undefined,
-                  commitMessage: String(args.message),
-                  selectedPaths: Array.isArray(args.paths) ? args.paths.map(String) : undefined,
-                });
-                recordAuditEvent(uid, 'github.committed', `${committed.owner_repo}@${committed.branch}`, 'success');
-                return finishOk(`Committed ${committed.committed_files} file(s)`, wrapStructured(makeToolResult('success', `Committed ${committed.committed_files} file(s) to ${committed.owner_repo}.`, { operation_id: op.operation_id, data: committed })), { appId: found.id });
-              }
-              if (name === 'pull_changes') {
-                return withProjectLock(uid, found.id, async () => {
-                  const latest = (await deps.getApp(uid, found.id, fbIdToken)) || found;
-                  const pulled = await ghPullOrImportRepository({
-                    token: tok,
-                    ownerRepo: String(args.owner_repo),
-                    branch: args.branch ? String(args.branch) : undefined,
-                    maxFiles: args.max_files !== undefined ? Number(args.max_files) : undefined,
-                  });
-                  const mergedFiles: Record<string, string | WorkspaceFile> = { ...latest.files };
-                  for (const [k, v] of Object.entries(pulled.files)) {
-                    if (!isSensitiveSecretFile(k)) mergedFiles[k] = v;
-                  }
-                  await deps.saveApp(uid, { id: latest.id, name: latest.name, description: latest.description, entryFile: latest.entryFile, source: latest.source, files: mergedFiles }, fbIdToken);
-                  recordAuditEvent(uid, 'github.pulled', `${args.owner_repo}@${pulled.branch}`, 'success');
-                  return finishOk(
-                    pulled.truncated
-                      ? `Pulled ${Object.keys(pulled.files).length}/${pulled.eligible_files} file(s) (truncated)`
-                      : `Pulled ${Object.keys(pulled.files).length} file(s)`,
-                    wrapStructured(
-                      makeToolResult('success', `Pulled ${Object.keys(pulled.files).length} file(s) from ${args.owner_repo}`, {
-                        operation_id: op.operation_id,
-                        ...(pulled.truncated
-                          ? { warnings: [`Repository pull truncated: omitted ${pulled.omitted_files.length} eligible file(s).`] }
-                          : {}),
-                        data: {
-                          file_count: Object.keys(pulled.files).length,
-                          branch: pulled.branch,
-                          truncated: pulled.truncated,
-                          omitted_files: pulled.omitted_files,
-                        },
-                      }),
-                    ),
-                    { appId: latest.id },
-                  );
-                });
-              }
-
-              // push_changes or sync_project_to_github
-              if (args.owner_repo) {
-                const pushed = await ghCommitAndPushChanges({
-                  token: tok,
-                  ownerRepo: String(args.owner_repo),
-                  app: found,
-                  branch: args.branch ? String(args.branch) : undefined,
-                  commitMessage: String(args.message ?? `Sync ${found.name} from Cortex Core`),
-                });
-                recordAuditEvent(uid, 'github.pushed', `${pushed.owner_repo}`, 'success');
-                return finishOk(`Pushed to ${pushed.owner_repo}`, wrapStructured(makeToolResult('success', `Pushed ${pushed.committed_files} file(s) to ${pushed.owner_repo}.`, { operation_id: op.operation_id, data: pushed })), { appId: found.id });
-              }
-              const pushed = await pushAppToGithubReal(
-                tok,
-                found,
-                args.repository_name ? String(args.repository_name) : undefined,
-                args.visibility === 'private' ? 'private' : 'public',
+              await deps.saveApp(uid, { id: latest.id, name: latest.name, description: latest.description, entryFile: latest.entryFile, source: latest.source, files: mergedFiles }, fbIdToken);
+              recordAuditEvent(uid, 'github.pulled', `${args.owner_repo}@${pulled.branch}`, 'success');
+              return finishOk(
+                pulled.truncated
+                  ? `Pulled ${Object.keys(pulled.files).length}/${pulled.eligible_files} file(s) (truncated)`
+                  : `Pulled ${Object.keys(pulled.files).length} file(s)`,
+                wrapStructured(
+                  makeToolResult('success', `Pulled ${Object.keys(pulled.files).length} file(s) from ${args.owner_repo}`, {
+                    operation_id: op.operation_id,
+                    ...(pulled.truncated
+                      ? { warnings: [`Repository pull truncated: omitted ${pulled.omitted_files.length} eligible file(s).`] }
+                      : {}),
+                    data: {
+                      file_count: Object.keys(pulled.files).length,
+                      branch: pulled.branch,
+                      truncated: pulled.truncated,
+                      omitted_files: pulled.omitted_files,
+                    },
+                  }),
+                ),
+                { appId: latest.id },
               );
-              recordAuditEvent(uid, 'github.synced', pushed.repoUrl, 'success');
-              return finishOk(`Synced "${found.name}" to ${pushed.repoUrl}`, wrapStructured(makeToolResult('success', `Synced to ${pushed.repoUrl}`, { operation_id: op.operation_id, data: pushed })), { appId: found.id });
-            },
+            });
+          }
+
+          // push_changes or sync_project_to_github
+          if (args.owner_repo) {
+            const pushed = await ghCommitAndPushChanges({
+              token: githubToken,
+              ownerRepo: String(args.owner_repo),
+              app: found,
+              branch: args.branch ? String(args.branch) : undefined,
+              commitMessage: String(args.message ?? `Sync ${found.name} from Cortex Core`),
+            });
+            recordAuditEvent(uid, 'github.pushed', `${pushed.owner_repo}`, 'success');
+            return finishOk(`Pushed to ${pushed.owner_repo}`, wrapStructured(makeToolResult('success', `Pushed ${pushed.committed_files} file(s) to ${pushed.owner_repo}.`, { operation_id: op.operation_id, data: pushed })), { appId: found.id });
+          }
+          const pushed = await pushAppToGithubReal(
+            githubToken,
+            found,
+            args.repository_name ? String(args.repository_name) : undefined,
+            args.visibility === 'private' ? 'private' : 'public',
           );
+          recordAuditEvent(uid, 'github.synced', pushed.repoUrl, 'success');
+          return finishOk(`Synced "${found.name}" to ${pushed.repoUrl}`, wrapStructured(makeToolResult('success', `Synced to ${pushed.repoUrl}`, { operation_id: op.operation_id, data: pushed })), { appId: found.id });
         } catch (err) {
           incMetric('provider_request_errors_total', 1);
-          const msg = err instanceof Error ? err.message : 'GitHub API error';
-          if (isAuthInvalidatedError(err)) {
-            return trackAndFail('GITHUB_NOT_CONNECTED', `GitHub token rejected (${msg}). Reconnect GitHub in Cortex MCP Hub.`, 'authentication');
-          }
-          return trackAndFail('GITHUB_ERROR', msg, 'provider', { retryable: true });
+          return trackAndFail('GITHUB_ERROR', err instanceof Error ? err.message : 'GitHub API error', 'provider', { retryable: true });
         }
       }
 
@@ -2966,19 +2793,14 @@ export async function executeCortexCoreTool(
         }
 
         try {
-          const record = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) =>
-              vercelDeployProjectNormalized({
-                uid,
-                vercelToken: creds.accessToken,
-                teamId: creds.teamId,
-                app: found,
-                config,
-                idempotencyKey: args.idempotency_key ? String(args.idempotency_key) : undefined,
-              }),
-          );
+          const record = await vercelDeployProjectNormalized({
+            uid,
+            vercelToken,
+            teamId: vercelCreds?.teamId,
+            app: found,
+            config,
+            idempotencyKey: args.idempotency_key ? String(args.idempotency_key) : undefined,
+          });
           return finishOk(
             `Submitted ${target} deployment (${record.deployment_id}) -> ${record.status}`,
             wrapStructured(
@@ -2991,11 +2813,7 @@ export async function executeCortexCoreTool(
             { appId: found.id, appName: found.name, detail: record.deployment_url },
           );
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
-          if (isAuthInvalidatedError(err)) {
-            return trackAndFail('VERCEL_NOT_CONNECTED', `Vercel token rejected (${msg}). Reconnect Vercel in Cortex MCP Hub.`, 'authentication', { appId: found.id });
-          }
-          return trackAndFail('DEPLOYMENT_FAILED', msg, 'deployment', { retryable: true, appId: found.id });
+          return trackAndFail('DEPLOYMENT_FAILED', err instanceof Error ? err.message : 'Vercel deployment failed', 'deployment', { retryable: true, appId: found.id });
         }
       }
 
@@ -3009,11 +2827,7 @@ export async function executeCortexCoreTool(
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account to inspect deployment status.', 'authentication');
         try {
-          const st = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) => vercelGetDeploymentStatusReal(creds.accessToken, deploymentId, creds.teamId),
-          );
+          const st = await vercelGetDeploymentStatusReal(vercelToken, deploymentId, vercelCreds?.teamId);
           return finishOk(
             `Deployment ${deploymentId} is ${st.status}`,
             wrapStructured(
@@ -3036,11 +2850,7 @@ export async function executeCortexCoreTool(
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account to read deployment logs.', 'authentication');
         try {
-          const logs = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) => vercelGetDeploymentLogsReal(creds.accessToken, deploymentId, creds.teamId, Number(args.limit ?? 80)),
-          );
+          const logs = await vercelGetDeploymentLogsReal(vercelToken, deploymentId, vercelCreds?.teamId, Number(args.limit ?? 80));
           return finishOk(
             `Fetched ${logs.length} deployment log event(s)`,
             wrapStructured(makeToolResult('success', `Fetched ${logs.length} log entries.`, { operation_id: op.operation_id, data: { deployment_id: deploymentId, events: logs } })),
@@ -3057,11 +2867,7 @@ export async function executeCortexCoreTool(
         let remote: unknown[] = [];
         if (vercelToken) {
           try {
-            remote = await runVercelWithAutoRecovery(
-              { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-              { req, uid, fbIdToken, clientSessionId },
-              (creds) => vercelListDeploymentsReal(creds.accessToken, creds.teamId, args.project_name ? String(args.project_name) : undefined, Number(args.limit ?? 15)),
-            );
+            remote = await vercelListDeploymentsReal(vercelToken, vercelCreds?.teamId, args.project_name ? String(args.project_name) : undefined, Number(args.limit ?? 15));
           } catch {
             remote = [];
           }
@@ -3078,11 +2884,7 @@ export async function executeCortexCoreTool(
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account first.', 'authentication');
         try {
-          const res = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) => vercelCancelDeploymentReal(creds.accessToken, deploymentId, creds.teamId),
-          );
+          const res = await vercelCancelDeploymentReal(vercelToken, deploymentId, vercelCreds?.teamId);
           recordAuditEvent(uid, 'deploy.cancelled', deploymentId, 'success');
           return finishOk(`Cancelled deployment ${deploymentId}`, wrapStructured(makeToolResult('cancelled', `Cancelled ${deploymentId}`, { operation_id: op.operation_id, data: res })));
         } catch (err) {
@@ -3108,11 +2910,7 @@ export async function executeCortexCoreTool(
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account first.', 'authentication');
         try {
-          const res = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) => vercelPromoteOrRollbackReal({ vercelToken: creds.accessToken, projectId: projId, deploymentId: depId, mode, teamId: creds.teamId }),
-          );
+          const res = await vercelPromoteOrRollbackReal({ vercelToken, projectId: projId, deploymentId: depId, mode, teamId: vercelCreds?.teamId });
           recordAuditEvent(uid, `deploy.${mode}`, `${projId}:${depId}`, 'success', { environment: 'production', approval_id: gate.record.approval_token });
           return finishOk(`Executed ${mode} on ${projId}`, wrapStructured(makeToolResult('success', `Vercel ${mode} succeeded.`, { operation_id: op.operation_id, data: res })));
         } catch (err) {
@@ -3136,11 +2934,7 @@ export async function executeCortexCoreTool(
         const vercelToken = vercelCreds?.accessToken || process.env['VERCEL_TOKEN']?.trim() || null;
         if (!vercelToken) return trackAndFail('VERCEL_NOT_CONNECTED', 'Connect Vercel account first.', 'authentication');
         try {
-          const res = await runVercelWithAutoRecovery(
-            { accessToken: vercelToken, teamId: vercelCreds?.teamId },
-            { req, uid, fbIdToken, clientSessionId },
-            (creds) => vercelConfigureDomainReal({ vercelToken: creds.accessToken, projectIdOrName: projId, domain, teamId: creds.teamId }),
-          );
+          const res = await vercelConfigureDomainReal({ vercelToken, projectIdOrName: projId, domain, teamId: vercelCreds?.teamId });
           recordAuditEvent(uid, 'deploy.domain_configured', `${projId}:${domain}`, 'success', { approval_id: gate.record.approval_token });
           return finishOk(`Configured domain ${domain}`, wrapStructured(makeToolResult('success', `Configured domain ${domain}`, { operation_id: op.operation_id, data: res })));
         } catch (err) {
@@ -3297,13 +3091,9 @@ export async function executeCortexCoreTool(
           getConnectedProviderTokenAsync('github', { req, uid, fbIdToken, clientSessionId }),
           getConnectedVercelCredentialsAsync({ req, uid, fbIdToken, clientSessionId }),
         ]);
-        const hasEnvGh = Boolean(process.env['GITHUB_TOKEN'] || process.env['GITHUB_ACCESS_TOKEN'] || process.env['GH_TOKEN']);
-        const hasEnvVc = Boolean(process.env['VERCEL_TOKEN'] || process.env['VERCEL_ACCESS_TOKEN']);
-        const ghConnected = Boolean(gh || hasEnvGh);
-        const vcConnected = Boolean(vc?.accessToken || hasEnvVc);
         return finishOk(
           'Checked provider health',
-          wrapStructured(makeToolResult('success', 'Provider status checked.', { operation_id: op.operation_id, data: { github_connected: ghConnected, vercel_connected: vcConnected, firebase_configured: true, supabase_configured: false, playwright_installed: false } })),
+          wrapStructured(makeToolResult('success', 'Provider status checked.', { operation_id: op.operation_id, data: { github_connected: Boolean(gh), vercel_connected: Boolean(vc?.accessToken), firebase_configured: true, supabase_configured: false, playwright_installed: false } })),
         );
       }
 
@@ -3828,41 +3618,6 @@ export async function executeCortexCoreTool(
         return finishOk(`Listed ${list.length} tools`, wrapStructured(makeToolResult('success', `${list.length} tool(s) available.`, { operation_id: op.operation_id, data: { count: list.length, tools: list } })));
       }
 
-      case 'get_agent_runtime_context': {
-        const modules = [...new Set(CORTEX_CORE_TOOLS.map((item) => item.module))].sort();
-        const toolsByModule = Object.fromEntries(modules.map((moduleName) => [moduleName, CORTEX_CORE_TOOLS.filter((item) => item.module === moduleName).length]));
-        return finishOk('Returned agent runtime context', wrapStructured(makeToolResult('success', 'Read-only agent runtime context.', {
-          operation_id: op.operation_id,
-          data: {
-            platform: 'Cortex MCP',
-            agent: { identity: effectiveClientName, explicitly_identified: hasExplicitIdentity },
-            protocol: { name: 'MCP', transport: 'JSON-RPC over authenticated HTTP' },
-            registry: { tool_count: CORTEX_CORE_TOOLS.length, modules, tools_by_module: toolsByModule, permission_classes: [...new Set(CORTEX_CORE_TOOLS.map((item) => item.permission))].sort() },
-            guarantees: ['Structured tool results', 'Operation and correlation IDs', 'Permission-aware execution', 'Approval-gated production operations'],
-            caveats: ['Telemetry is process-local and may reset when an instance restarts.', 'This tool reports capabilities; the connected AI makes all reasoning and execution decisions.'],
-          },
-        })));
-      }
-      case 'inspect_tool_contract': {
-        const toolName = String(args.tool_name ?? '').trim();
-        const definition = CORTEX_CORE_TOOLS.find((item) => item.name === toolName);
-        if (!definition) return trackAndFail('TOOL_NOT_FOUND', `No registered tool named "${toolName}".`, 'not_found');
-        return finishOk(`Inspected ${toolName}`, wrapStructured(makeToolResult('success', `Contract for ${toolName}.`, { operation_id: op.operation_id, data: definition })));
-      }
-      case 'validate_tool_arguments': {
-        const toolName = String(args.tool_name ?? '').trim();
-        const definition = CORTEX_CORE_TOOLS.find((item) => item.name === toolName);
-        if (!definition) return trackAndFail('TOOL_NOT_FOUND', `No registered tool named "${toolName}".`, 'not_found');
-        const proposed = args.arguments;
-        if (!proposed || typeof proposed !== 'object' || Array.isArray(proposed)) return trackAndFail('VALIDATION_ERROR', 'arguments must be a JSON object.', 'validation');
-        const errors: string[] = [];
-        validateToolArgs(proposed, definition.inputSchema, 'arguments', errors);
-        return finishOk(`Validated arguments for ${toolName}`, wrapStructured(makeToolResult(errors.length ? 'error' : 'success', errors.length ? 'Arguments failed schema validation.' : 'Arguments satisfy the published schema.', {
-          operation_id: op.operation_id,
-          data: { tool_name: toolName, valid: errors.length === 0, errors, schema: definition.inputSchema },
-        }), errors.length > 0));
-      }
-
       case 'plan_workflow': {
         const wf = planWorkflow({
           uid,
@@ -4158,7 +3913,6 @@ export async function executeCortexCoreTool(
             makeToolResult('success', `${isUpdate ? 'Updated' : 'Created'} hosted PKCE consent page "${page.name}".`, {
               operation_id: op.operation_id,
               data: {
-                consent_id: page.id,
                 page,
                 synced_to_cloud: syncedToCloud,
                 sdk_endpoints: buildPkceAuthSdkGuide(baseOrigin, page),

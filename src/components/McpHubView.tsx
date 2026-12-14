@@ -393,35 +393,10 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
     error: providerError,
     setupHint,
     clearMessages: clearProviderMessages,
-    refreshStatus: refreshProviderStatus,
     connectProvider,
     connectVercelToken,
     disconnect: disconnectProvider,
   } = useProviderOAuth(authUser);
-  const [syncingProviderCloud, setSyncingProviderCloud] = useState(false);
-
-  const handleSyncProvidersToCloud = async () => {
-    setSyncingProviderCloud(true);
-    try {
-      const idToken = authUser ? await authUser.getIdToken() : null;
-      const fbRefresh = authUser?.refreshToken || '';
-      const res = await fetch('/api/oauth/providers/sync-cloud', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getProviderClientHeaders(),
-          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-          ...(fbRefresh ? { 'X-Firebase-Refresh-Token': fbRefresh } : {}),
-        },
-      });
-      if (res.ok) {
-        await refreshProviderStatus(true);
-      }
-    } finally {
-      setSyncingProviderCloud(false);
-    }
-  };
 
   const mcpEndpoint =
     typeof window !== 'undefined' ? `${window.location.origin}/api/mcp` : 'https://your-app/api/mcp';
@@ -1119,37 +1094,9 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                           </span>
                         </div>
                         {info?.connected && info.account ? (
-                          <div className="space-y-0.5">
-                            <div className="flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400">
-                              <CheckCircle2 className="h-3 w-3 shrink-0" />
-                              <span className="truncate">@{info.account.username}</span>
-                            </div>
-                            <div className="flex items-center gap-1.5 text-[10px]">
-                              {!authUser ? (
-                                <span className="text-amber-700 dark:text-amber-400">
-                                  Browser cookie only — sign in to sync to /api/mcp
-                                </span>
-                              ) : info.cloudSynced === true ? (
-                                <span className="inline-flex items-center gap-1 text-emerald-600/90 dark:text-emerald-400/90">
-                                  <Cloud className="h-2.5 w-2.5 shrink-0" />
-                                  <span>Cloud-synced for /api/mcp</span>
-                                </span>
-                              ) : info.cloudSynced === false ? (
-                                <>
-                                  <span className="text-amber-700 dark:text-amber-400">
-                                    Not synced to /api/mcp cloud yet
-                                  </span>
-                                  <button
-                                    type="button"
-                                    disabled={syncingProviderCloud}
-                                    onClick={() => void handleSyncProvidersToCloud()}
-                                    className="font-semibold text-[#5B49E6] hover:underline disabled:opacity-50 cursor-pointer dark:text-[#C4B5FD]"
-                                  >
-                                    {syncingProviderCloud ? 'Syncing...' : 'Sync to MCP'}
-                                  </button>
-                                </>
-                              ) : null}
-                            </div>
+                          <div className="flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="h-3 w-3 shrink-0" />
+                            <span className="truncate">@{info.account.username}</span>
                           </div>
                         ) : (
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1200,28 +1147,6 @@ export const McpHubView: React.FC<McpHubViewProps> = ({
                 );
               })}
             </div>
-
-            {((providerStatus?.github.connected && (!authUser || providerStatus.github.cloudSynced === false)) ||
-              (providerStatus?.vercel.connected && (!authUser || providerStatus.vercel.cloudSynced === false))) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
-                <span>
-                  {!authUser
-                    ? 'Connected in this browser only. Sign in with Google above so external MCP clients (/api/mcp) can use these connections persistently.'
-                    : 'One or more connections are currently stored in this browser but not yet synced to cloud storage for external MCP clients (/api/mcp).'}
-                </span>
-                {authUser && (
-                  <button
-                    type="button"
-                    disabled={syncingProviderCloud}
-                    onClick={() => void handleSyncProvidersToCloud()}
-                    className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 cursor-pointer dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${syncingProviderCloud ? 'animate-spin' : ''}`} />
-                    <span>{syncingProviderCloud ? 'Syncing...' : 'Sync to MCP Cloud'}</span>
-                  </button>
-                )}
-              </div>
-            )}
 
             {showVercelTokenForm && (
               <form

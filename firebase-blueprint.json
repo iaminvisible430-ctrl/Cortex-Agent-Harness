@@ -159,7 +159,7 @@
         },
         "value": {
           "type": "string",
-          "maxLength": 12000
+          "maxLength": 4000
         },
         "pinned": {
           "type": "boolean"

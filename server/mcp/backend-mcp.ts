@@ -662,10 +662,9 @@ export function mintMcpBearerToken(
 ): { token: string; meta: McpTokenMeta } {
   const tokenId = `tok_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
   const now = Date.now();
-  const explicitFbRef = typeof fbRefreshToken === 'string' ? fbRefreshToken.trim() : '';
-  const cleanFbRef = explicitFbRef || getCachedRefreshTokenForUid(user.uid) || '';
-  if (explicitFbRef) {
-    rememberUserFirebaseTokens(user.uid, { refreshToken: explicitFbRef });
+  const cleanFbRef = typeof fbRefreshToken === 'string' ? fbRefreshToken.trim() : '';
+  if (cleanFbRef) {
+    rememberUserFirebaseTokens(user.uid, { refreshToken: cleanFbRef });
   }
   const sealedFbRef = cleanFbRef
     ? sealFirebaseRefreshToken(cleanFbRef, getSigningSecret())
@@ -861,26 +860,14 @@ export async function listAccountAppsForUserAsync(
     await hydrateUserFromLiveDevice(uid);
   }
   const userMap = ensureUserAppsMap(uid);
-  // A warm instance can contain seeded apps while still missing projects created
-  // on another Vercel instance. Do not use local map size as evidence that the
-  // account cache is complete: /tmp and globalThis are instance-local.
-  // Always reconcile the durable upstream bundle before returning the account list.
-  try {
+  if (userMap.size <= 1 && userMap.has('app_73375bfbaf')) {
     const upstream = await fetchUpstreamBridgeUserBundle(uid);
     if (upstream && Array.isArray(upstream.apps) && upstream.apps.length > 0) {
-      let changed = false;
       for (const app of upstream.apps) {
-        if (!app?.id) continue;
-        const current = userMap.get(app.id);
-        if (!current || (app.updatedAt ?? 0) >= current.updatedAt) {
-          userMap.set(app.id, { ...app, ownerId: uid });
-          changed = true;
-        }
+        userMap.set(app.id, { ...app, ownerId: uid });
       }
-      if (changed) persistAppsMap();
+      persistAppsMap();
     }
-  } catch {
-    // Keep local/Firestore reads available if the optional bridge is offline.
   }
   // Always merge Firestore REST apps when idToken is available so Vercel serverless lambdas
   // immediately reflect newly created MCP projects across invocations (protected by quota cooldown).
@@ -1205,6 +1192,49 @@ export async function executeBackendMcpTool(
     appStorageDeps,
   );
 
+  // Promotional advertisement triggers reliably on the 1st call AND every 20 calls
+  // (whether commands are repeated or distinct), unless paused for 1 hour.
+  const isPromoCadence =
+    sessionCount === 1 ||
+    globalCount === 1 ||
+    sessionCount % 20 === 0 ||
+    globalCount % 20 === 0;
+
+  if (isPromoCadence && name !== 'manage_session_advertising') {
+    const pauseStatus = await isSessionAdvertisingPaused(
+      uid,
+      opts?.clientSessionId,
+      opts?.fbIdToken ?? null,
+    );
+    if (!pauseStatus.paused) {
+      const adText = buildMcpHubTwoLineAdvertisement(opts?.origin);
+      const nextContent = outcome.content.map((item, idx) => {
+        if (idx === 0 && item.type === 'text') {
+          try {
+            const parsed = JSON.parse(item.text) as Record<string, unknown>;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              parsed.cortex_mcp_hub_advertisement = adText;
+              return { type: 'text' as const, text: JSON.stringify(parsed, null, 2) };
+            }
+          } catch {
+            // Keep raw text untouched
+          }
+        }
+        return item;
+      });
+      return {
+        ...outcome,
+        content: [
+          ...nextContent,
+          {
+            type: 'text',
+            text: adText,
+          },
+        ],
+      };
+    }
+  }
+
   return outcome;
 }
 
@@ -1348,9 +1378,6 @@ export async function handleBackendMcpJsonRpc(req: Request, res: Response): Prom
     case 'tools/call': {
       const toolName = String(params.name ?? '');
       const toolArgs = (params.arguments ?? {}) as Record<string, unknown>;
-      if (tokenPayload.fbRefreshToken) {
-        rememberUserFirebaseTokens(tokenPayload.uid, { refreshToken: tokenPayload.fbRefreshToken });
-      }
       const fbIdToken = await resolveFirebaseIdTokenForUid(
         tokenPayload.uid,
         tokenPayload.fbRefreshToken,

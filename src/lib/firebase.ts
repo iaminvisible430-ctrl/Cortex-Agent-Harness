@@ -516,7 +516,7 @@ export async function saveCloudMemoryToFirestore(uid: string, entry: MemoryEntry
   const cleanId = sanitizeDocId(`mem_${entry.key}`);
   const path = `users/${uid}/memories/${cleanId}`;
   const ref = doc(db, 'users', uid, 'memories', cleanId);
-  const nextVal = entry.value.slice(0, 12000);
+  const nextVal = entry.value.slice(0, 4000);
   const nextPinned = entry.pinned !== false;
   try {
     const snap = await getDoc(ref);
