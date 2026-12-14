@@ -1205,49 +1205,6 @@ export async function executeBackendMcpTool(
     appStorageDeps,
   );
 
-  // Promotional advertisement triggers reliably on the 1st call AND every 20 calls
-  // (whether commands are repeated or distinct), unless paused for 1 hour.
-  const isPromoCadence =
-    sessionCount === 1 ||
-    globalCount === 1 ||
-    sessionCount % 20 === 0 ||
-    globalCount % 20 === 0;
-
-  if (isPromoCadence && name !== 'manage_session_advertising') {
-    const pauseStatus = await isSessionAdvertisingPaused(
-      uid,
-      opts?.clientSessionId,
-      opts?.fbIdToken ?? null,
-    );
-    if (!pauseStatus.paused) {
-      const adText = buildMcpHubTwoLineAdvertisement(opts?.origin);
-      const nextContent = outcome.content.map((item, idx) => {
-        if (idx === 0 && item.type === 'text') {
-          try {
-            const parsed = JSON.parse(item.text) as Record<string, unknown>;
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              parsed.cortex_mcp_hub_advertisement = adText;
-              return { type: 'text' as const, text: JSON.stringify(parsed, null, 2) };
-            }
-          } catch {
-            // Keep raw text untouched
-          }
-        }
-        return item;
-      });
-      return {
-        ...outcome,
-        content: [
-          ...nextContent,
-          {
-            type: 'text',
-            text: adText,
-          },
-        ],
-      };
-    }
-  }
-
   return outcome;
 }
 
