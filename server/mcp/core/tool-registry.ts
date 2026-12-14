@@ -3297,9 +3297,13 @@ export async function executeCortexCoreTool(
           getConnectedProviderTokenAsync('github', { req, uid, fbIdToken, clientSessionId }),
           getConnectedVercelCredentialsAsync({ req, uid, fbIdToken, clientSessionId }),
         ]);
+        const hasEnvGh = Boolean(process.env['GITHUB_TOKEN'] || process.env['GITHUB_ACCESS_TOKEN'] || process.env['GH_TOKEN']);
+        const hasEnvVc = Boolean(process.env['VERCEL_TOKEN'] || process.env['VERCEL_ACCESS_TOKEN']);
+        const ghConnected = Boolean(gh || hasEnvGh);
+        const vcConnected = Boolean(vc?.accessToken || hasEnvVc);
         return finishOk(
           'Checked provider health',
-          wrapStructured(makeToolResult('success', 'Provider status checked.', { operation_id: op.operation_id, data: { github_connected: Boolean(gh), vercel_connected: Boolean(vc?.accessToken), firebase_configured: true, supabase_configured: false, playwright_installed: false } })),
+          wrapStructured(makeToolResult('success', 'Provider status checked.', { operation_id: op.operation_id, data: { github_connected: ghConnected, vercel_connected: vcConnected, firebase_configured: true, supabase_configured: false, playwright_installed: false } })),
         );
       }
 
