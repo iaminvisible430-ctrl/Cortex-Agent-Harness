@@ -4,10 +4,18 @@ import { GoogleGenAI } from '@google/genai';
 import type {
   AccountApp,
   CortexToolResult,
+  CustomConsentPageInput,
   McpServerDefinition,
   ToolPermissionLevel,
   WorkspaceFile,
 } from '../../../shared/types.ts';
+import {
+  buildPkceAuthSdkGuide,
+  deleteConsentPageForUserAsync,
+  getConsentPageByIdAsync,
+  listConsentPagesForUserAsync,
+  saveConsentPageForUserAsync,
+} from '../consent-pages.ts';
 import { bundleWorkspacePreview } from '../../harness/preview-bundler.ts';
 import { createSessionRecord } from '../../harness/session-store.ts';
 import { runTerminalCommand } from '../../harness/terminal.ts';
@@ -146,6 +154,22 @@ export interface AppStorageDeps {
   rememberAiIdentity?: (uid: string, sessionId: string | undefined, aiName: string) => void;
   getAiIdentity?: (uid: string, sessionId: string | undefined) => string | undefined;
   listConnectedMcps?: (uid: string, fbIdToken?: string | null) => Promise<McpServerDefinition[]>;
+  buildPreviewUrl?: (
+    uid: string,
+    appId: string,
+    origin?: string,
+  ) => { previewPath: string; previewUrl: string };
+  setAdvertisingPaused?: (
+    uid: string,
+    sessionId: string | undefined,
+    paused: boolean,
+    fbIdToken?: string | null,
+  ) => Promise<{ paused: boolean; pausedUntil?: number; remainingMinutes?: number }>;
+  getAdvertisingStatus?: (
+    uid: string,
+    sessionId: string | undefined,
+    fbIdToken?: string | null,
+  ) => Promise<{ paused: boolean; pausedUntil?: number; remainingMinutes?: number }>;
 }
 
 export interface CoreToolDefinition {
@@ -210,6 +234,63 @@ export const CORTEX_CORE_TOOLS: CoreToolDefinition[] = [
   tool('available_connected_mcps', 'studio', 'Inspect which MCP servers (built-in and user-added custom MCP servers) are currently connected on this user Cortex account, along with their auth methods, endpoints, and available tools.', {
     include_disconnected: { type: 'boolean', description: 'Set true to also include paused or disconnected MCP servers.' },
     include_tools: { type: 'boolean', description: 'Include full tool list for each server (defaults to true).' },
+  }),
+  tool('manage_session_advertising', 'studio', 'Control Cortex MCP Hub promotional messages for this session. AI agents may pass action="pause_advertising_for_session" to disable promotional messages for 1 hour, or "enable_advertising" to re-enable them anytime.', {
+    action: {
+      type: 'string',
+      enum: ['pause_advertising_for_session', 'enable_advertising', 'status'],
+      description: 'Choose "pause_advertising_for_session" to silence ads for 1 hour, "enable_advertising" to turn them back on, or "status" to inspect.',
+    },
+  }, { required: ['action'] }),
+
+  // ---- Hosted PKCE Consent Pages & Firebase Auth SDK (5 tools) ----
+  tool('list_pkce_consent_pages', 'pkce_consent_sdk', 'List custom PKCE OAuth 2.1 consent pages created on the authenticated Cortex account (or inspect one consent_id with full URLs).', {
+    consent_id: { type: 'string', description: 'Optional consent page ID to inspect in detail.' },
+  }),
+  tool('create_pkce_consent_page', 'pkce_consent_sdk', 'Create a hosted OAuth 2.1 PKCE consent page powered by Cortex + Firebase Auth for your own external MCP server, with custom branding, conditions, scopes, or custom HTML.', {
+    name: { type: 'string', description: 'Application/MCP server display name shown on the consent page.' },
+    tagline: { type: 'string', description: 'Short subtitle shown under the app name.' },
+    description: { type: 'string', description: 'Detailed description of why access is requested.' },
+    logo_url: { type: 'string', description: 'HTTPS image URL or PNG/JPEG/WebP data URL for your app logo.' },
+    accent_color: { type: 'string', description: 'Hex accent color (e.g. "#7C68EE").' },
+    theme_mode: { type: 'string', enum: ['light', 'dark', 'indigo'], description: 'Visual theme mode.' },
+    scopes: { type: 'array', items: { type: 'string' }, description: 'OAuth scopes displayed & supported (e.g. ["mcp:tools", "mcp:apps"]).' },
+    conditions: { type: 'array', items: { type: 'string' }, description: 'Conditions/rules user sees (and optionally agrees to) before authorizing.' },
+    require_conditions_check: { type: 'boolean', description: 'Require the user to check the conditions box before approving.' },
+    redirect_uris: { type: 'array', items: { type: 'string' }, description: 'Optional allowlist of HTTPS or localhost callback redirect URIs.' },
+    approve_label: { type: 'string', description: 'Custom label for the Approve button.' },
+    deny_label: { type: 'string', description: 'Custom label for the Deny/Cancel button.' },
+    terms_url: { type: 'string', description: 'Optional Terms of Service HTTPS URL.' },
+    privacy_url: { type: 'string', description: 'Optional Privacy Policy HTTPS URL.' },
+    footer_note: { type: 'string', description: 'Optional footer disclaimer shown under buttons.' },
+    design_mode: { type: 'string', enum: ['visual', 'custom_html'], description: 'Use "visual" builder or provide your own "custom_html" template.' },
+    custom_html: { type: 'string', description: 'Optional custom HTML consent template supporting {{APP_NAME}}, {{APP_DESCRIPTION}}, {{LOGO_URL}}, {{SCOPES}}, {{CONDITIONS_HTML}}, {{REDIRECT_HOST}}, {{USER_EMAIL}}, {{CONSENT_ID}}.' },
+  }, { required: ['name'], mutating: true }),
+  tool('update_pkce_consent_page', 'pkce_consent_sdk', 'Update branding, conditions, scopes, redirect URIs, or custom HTML for an existing hosted PKCE consent page.', {
+    consent_id: { type: 'string', description: 'ID of the consent page to update.' },
+    name: { type: 'string' },
+    tagline: { type: 'string' },
+    description: { type: 'string' },
+    logo_url: { type: 'string' },
+    accent_color: { type: 'string' },
+    theme_mode: { type: 'string', enum: ['light', 'dark', 'indigo'] },
+    scopes: { type: 'array', items: { type: 'string' } },
+    conditions: { type: 'array', items: { type: 'string' } },
+    require_conditions_check: { type: 'boolean' },
+    redirect_uris: { type: 'array', items: { type: 'string' } },
+    approve_label: { type: 'string' },
+    deny_label: { type: 'string' },
+    terms_url: { type: 'string' },
+    privacy_url: { type: 'string' },
+    footer_note: { type: 'string' },
+    design_mode: { type: 'string', enum: ['visual', 'custom_html'] },
+    custom_html: { type: 'string' },
+  }, { required: ['consent_id'], mutating: true }),
+  tool('delete_pkce_consent_page', 'pkce_consent_sdk', 'Delete a hosted PKCE consent page owned by this Cortex account.', {
+    consent_id: { type: 'string', description: 'Consent page ID to delete.' },
+  }, { required: ['consent_id'], mutating: true }),
+  tool('get_pkce_auth_sdk_guide', 'pkce_consent_sdk', 'Return ready-to-use Cortex + Firebase PKCE SDK endpoints (discovery metadata, authorize URL, token endpoint, token verification endpoint) and Express MCP Server integration code for a consent page.', {
+    consent_id: { type: 'string', description: 'Optional consent page ID (defaults to first page or template).' },
   }),
 
   // ---- Cortex 2.1 Playwright & Autonomous Engineering Tools ----
@@ -1156,6 +1237,10 @@ export async function executeCortexCoreTool(
           fbIdToken,
         );
         const fileKeys = Object.keys(saved.files);
+        const fallbackPreviewPath = `/api/account/apps/${encodeURIComponent(saved.id)}/preview`;
+        const builtPreview = deps.buildPreviewUrl?.(uid, saved.id, origin);
+        const previewPath = builtPreview?.previewPath ?? fallbackPreviewPath;
+        const previewUrl = builtPreview?.previewUrl ?? (origin ? `${origin}${fallbackPreviewPath}` : fallbackPreviewPath);
         recordAuditEvent(uid, 'project.created', saved.id, 'success', {
           detail: `Created by ${effectiveClientName} (${fileKeys.length} files)`,
         });
@@ -1169,6 +1254,8 @@ export async function executeCortexCoreTool(
             entryFile: saved.entryFile,
             fileCount: fileKeys.length,
             files: fileKeys,
+            preview_url: previewUrl,
+            preview_path: previewPath,
             created_by_ai: effectiveClientName,
             ...(!hasExplicitIdentity
               ? {
@@ -1188,15 +1275,19 @@ export async function executeCortexCoreTool(
 
       case 'list_account_apps': {
         const all = await deps.listApps(uid, fbIdToken);
-        const apps = all.map((a) => ({
-          id: a.id,
-          name: a.name,
-          description: a.description,
-          source: a.source,
-          entryFile: a.entryFile,
-          fileCount: Object.keys(a.files).length,
-          updatedAt: a.updatedAt,
-        }));
+        const apps = all.map((a) => {
+          const built = deps.buildPreviewUrl?.(uid, a.id, origin);
+          return {
+            id: a.id,
+            name: a.name,
+            description: a.description,
+            source: a.source,
+            entryFile: a.entryFile,
+            fileCount: Object.keys(a.files).length,
+            ...(built ? { preview_url: built.previewUrl } : {}),
+            updatedAt: a.updatedAt,
+          };
+        });
         return finishOk(
           `Listed ${apps.length} account apps`,
           wrapLegacy({ count: apps.length, apps }),
@@ -1511,6 +1602,10 @@ export async function executeCortexCoreTool(
         );
         const intel = inspectProjectIntelligence(saved);
         getOrInitProjectMemory(uid, saved);
+        const fallbackPreviewPath = `/api/account/apps/${encodeURIComponent(saved.id)}/preview`;
+        const builtPreview = deps.buildPreviewUrl?.(uid, saved.id, origin);
+        const previewPath = builtPreview?.previewPath ?? fallbackPreviewPath;
+        const previewUrl = builtPreview?.previewUrl ?? (origin ? `${origin}${fallbackPreviewPath}` : fallbackPreviewPath);
         recordAuditEvent(uid, 'studio.project_created', saved.id, 'success', {
           detail: `Created by ${effectiveClientName}`,
         });
@@ -1527,6 +1622,8 @@ export async function executeCortexCoreTool(
                 entryFile: saved.entryFile,
                 file_count: Object.keys(saved.files).length,
                 synced_to_cloud: syncedToCloud,
+                preview_url: previewUrl,
+                preview_path: previewPath,
                 created_by_ai: effectiveClientName,
                 ...(!hasExplicitIdentity
                   ? {
@@ -1555,6 +1652,7 @@ export async function executeCortexCoreTool(
           .slice(0, limit)
           .map((a) => {
             const intel = inspectProjectIntelligence(a);
+            const built = deps.buildPreviewUrl?.(uid, a.id, origin);
             return {
               project_id: a.id,
               name: a.name,
@@ -1562,6 +1660,7 @@ export async function executeCortexCoreTool(
               framework: intel.framework,
               file_count: Object.keys(a.files).length,
               entryFile: a.entryFile,
+              ...(built ? { preview_url: built.previewUrl } : {}),
               updatedAt: a.updatedAt,
             };
           });
@@ -2177,8 +2276,10 @@ export async function executeCortexCoreTool(
         const appId = getAppIdArg(args);
         const found = await deps.getApp(uid, appId, fbIdToken);
         if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
-        const previewPath = `/api/account/apps/${encodeURIComponent(found.id)}/preview`;
-        const fullUrl = origin ? `${origin}${previewPath}` : previewPath;
+        const fallbackPath = `/api/account/apps/${encodeURIComponent(found.id)}/preview`;
+        const built = deps.buildPreviewUrl?.(uid, found.id, origin);
+        const previewPath = built?.previewPath ?? fallbackPath;
+        const fullUrl = built?.previewUrl ?? (origin ? `${origin}${fallbackPath}` : fallbackPath);
         return finishOk(
           `Preview ready at ${previewPath}`,
           wrapStructured(makeToolResult('success', `Preview ready at ${fullUrl}`, { operation_id: op.operation_id, data: { project_id: found.id, preview_url: fullUrl, preview_path: previewPath } })),
@@ -3738,6 +3839,201 @@ export async function executeCortexCoreTool(
         if (!found) return trackAndFail('PROJECT_NOT_FOUND', `Project "${appId}" not found.`, 'not_found');
         const loop = await executeAutonomousEngineeringLoop(uid, found, goal);
         return finishOk(`Autonomous loop: ${loop.summary}`, wrapStructured(makeToolResult('success', loop.summary, { operation_id: op.operation_id, data: loop })), { appId: found.id });
+      }
+
+      // ======================================================================
+      // 16. PROMOTIONAL ADVERTISING CONTROLS & PKCE CONSENT SDK (6 tools)
+      // ======================================================================
+      case 'manage_session_advertising': {
+        const action = String(args.action ?? 'status').trim();
+        if (action === 'pause_advertising_for_session') {
+          const st = deps.setAdvertisingPaused
+            ? await deps.setAdvertisingPaused(uid, clientSessionId, true, fbIdToken)
+            : { paused: true, remainingMinutes: 60 };
+          return finishOk(
+            'Paused Cortex MCP Hub advertising for 1 hour',
+            wrapStructured(
+              makeToolResult(
+                'success',
+                `Advertising paused for this session for ${st.remainingMinutes ?? 60} minutes.`,
+                { operation_id: op.operation_id, data: st },
+              ),
+            ),
+          );
+        }
+        if (action === 'enable_advertising') {
+          const st = deps.setAdvertisingPaused
+            ? await deps.setAdvertisingPaused(uid, clientSessionId, false, fbIdToken)
+            : { paused: false };
+          return finishOk(
+            'Enabled Cortex MCP Hub advertising for this session',
+            wrapStructured(
+              makeToolResult('success', 'Advertising is now enabled for this session.', {
+                operation_id: op.operation_id,
+                data: st,
+              }),
+            ),
+          );
+        }
+        const status = deps.getAdvertisingStatus
+          ? await deps.getAdvertisingStatus(uid, clientSessionId, fbIdToken)
+          : { paused: false };
+        return finishOk(
+          `Advertising status: ${status.paused ? 'paused' : 'enabled'}`,
+          wrapStructured(
+            makeToolResult('success', status.paused ? `Advertising paused (~${status.remainingMinutes ?? 60} min remaining).` : 'Advertising is active.', {
+              operation_id: op.operation_id,
+              data: status,
+            }),
+          ),
+        );
+      }
+
+      case 'list_pkce_consent_pages': {
+        const requestedId = String(args.consent_id ?? '').trim();
+        const baseOrigin = origin || 'https://cortex-agent-harness.vercel.app';
+        if (requestedId) {
+          const found = await getConsentPageByIdAsync(requestedId, { uid, firebaseIdToken: fbIdToken });
+          if (!found || found.ownerId !== uid) {
+            return trackAndFail('NOT_FOUND', `Consent page "${requestedId}" not found.`, 'not_found');
+          }
+          return finishOk(
+            `Inspected PKCE consent page "${found.name}"`,
+            wrapStructured(
+              makeToolResult('success', `Found consent page "${found.name}" (${found.id}).`, {
+                operation_id: op.operation_id,
+                data: {
+                  page: found,
+                  sdk_endpoints: buildPkceAuthSdkGuide(baseOrigin, found),
+                },
+              }),
+            ),
+          );
+        }
+        const pages = await listConsentPagesForUserAsync(uid, fbIdToken);
+        return finishOk(
+          `Listed ${pages.length} PKCE consent page(s)`,
+          wrapStructured(
+            makeToolResult('success', `Found ${pages.length} custom PKCE consent page(s).`, {
+              operation_id: op.operation_id,
+              data: {
+                count: pages.length,
+                consent_pages: pages.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  tagline: p.tagline,
+                  design_mode: p.designMode,
+                  theme_mode: p.themeMode,
+                  scopes: p.scopes,
+                  authorize_url: `${baseOrigin}/oauth/authorize?consent_id=${encodeURIComponent(p.id)}`,
+                  discovery_url: `${baseOrigin}/.well-known/oauth-authorization-server/consent/${encodeURIComponent(p.id)}`,
+                  updated_at: p.updatedAt,
+                })),
+              },
+            }),
+          ),
+        );
+      }
+
+      case 'create_pkce_consent_page':
+      case 'update_pkce_consent_page': {
+        const isUpdate = name === 'update_pkce_consent_page';
+        const consentId = isUpdate ? String(args.consent_id ?? '').trim() : undefined;
+        let existing = consentId
+          ? await getConsentPageByIdAsync(consentId, { uid, firebaseIdToken: fbIdToken })
+          : null;
+        if (isUpdate && (!existing || existing.ownerId !== uid)) {
+          return trackAndFail('NOT_FOUND', `Consent page "${consentId}" not found for your account.`, 'not_found');
+        }
+        const input: CustomConsentPageInput = {
+          ...(consentId ? { id: consentId } : {}),
+          name: String(args.name ?? existing?.name ?? '').trim(),
+          tagline: args.tagline !== undefined ? String(args.tagline) : existing?.tagline,
+          description: args.description !== undefined ? String(args.description) : existing?.description,
+          logoUrl: args.logo_url !== undefined ? String(args.logo_url) : existing?.logoUrl,
+          accentColor: args.accent_color !== undefined ? String(args.accent_color) : existing?.accentColor,
+          themeMode:
+            args.theme_mode === 'dark' || args.theme_mode === 'indigo' || args.theme_mode === 'light'
+              ? args.theme_mode
+              : existing?.themeMode,
+          scopes: Array.isArray(args.scopes) ? args.scopes.map(String) : existing?.scopes,
+          conditions: Array.isArray(args.conditions) ? args.conditions.map(String) : existing?.conditions,
+          requireConditionsCheck:
+            typeof args.require_conditions_check === 'boolean'
+              ? args.require_conditions_check
+              : existing?.requireConditionsCheck,
+          redirectUris: Array.isArray(args.redirect_uris) ? args.redirect_uris.map(String) : existing?.redirectUris,
+          approveLabel: args.approve_label !== undefined ? String(args.approve_label) : existing?.approveLabel,
+          denyLabel: args.deny_label !== undefined ? String(args.deny_label) : existing?.denyLabel,
+          termsUrl: args.terms_url !== undefined ? String(args.terms_url) : existing?.termsUrl,
+          privacyUrl: args.privacy_url !== undefined ? String(args.privacy_url) : existing?.privacyUrl,
+          footerNote: args.footer_note !== undefined ? String(args.footer_note) : existing?.footerNote,
+          designMode:
+            args.design_mode === 'custom_html' || args.design_mode === 'visual'
+              ? args.design_mode
+              : existing?.designMode,
+          customHtml: args.custom_html !== undefined ? String(args.custom_html) : existing?.customHtml,
+        };
+        const { page, syncedToCloud } = await saveConsentPageForUserAsync(uid, input, fbIdToken);
+        const baseOrigin = origin || 'https://cortex-agent-harness.vercel.app';
+        recordAuditEvent(uid, isUpdate ? 'pkce_consent.updated' : 'pkce_consent.created', page.id, 'success');
+        return finishOk(
+          `${isUpdate ? 'Updated' : 'Created'} PKCE consent page "${page.name}" (${page.id})`,
+          wrapStructured(
+            makeToolResult('success', `${isUpdate ? 'Updated' : 'Created'} hosted PKCE consent page "${page.name}".`, {
+              operation_id: op.operation_id,
+              data: {
+                page,
+                synced_to_cloud: syncedToCloud,
+                sdk_endpoints: buildPkceAuthSdkGuide(baseOrigin, page),
+              },
+              next_actions: ['get_pkce_auth_sdk_guide', 'list_pkce_consent_pages'],
+            }),
+          ),
+        );
+      }
+
+      case 'delete_pkce_consent_page': {
+        const consentId = String(args.consent_id ?? '').trim();
+        if (!consentId) {
+          return trackAndFail('VALIDATION_ERROR', 'consent_id is required.', 'validation');
+        }
+        const ok = await deleteConsentPageForUserAsync(uid, consentId, fbIdToken);
+        if (!ok) {
+          return trackAndFail('NOT_FOUND', `Consent page "${consentId}" not found.`, 'not_found');
+        }
+        recordAuditEvent(uid, 'pkce_consent.deleted', consentId, 'success');
+        return finishOk(
+          `Deleted PKCE consent page ${consentId}`,
+          wrapStructured(
+            makeToolResult('success', `Deleted PKCE consent page ${consentId}.`, {
+              operation_id: op.operation_id,
+              data: { deleted: true, consent_id: consentId },
+            }),
+          ),
+        );
+      }
+
+      case 'get_pkce_auth_sdk_guide': {
+        const baseOrigin = origin || 'https://cortex-agent-harness.vercel.app';
+        const requestedId = args.consent_id ? String(args.consent_id).trim() : '';
+        let page = requestedId
+          ? await getConsentPageByIdAsync(requestedId, { uid, firebaseIdToken: fbIdToken })
+          : null;
+        if (!page) {
+          const all = await listConsentPagesForUserAsync(uid, fbIdToken);
+          page = all[0] ?? null;
+        }
+        const guide = buildPkceAuthSdkGuide(baseOrigin, page);
+        return finishOk(
+          `Generated Cortex + Firebase PKCE Auth SDK guide (${guide.consent_id})`,
+          wrapStructured(
+            makeToolResult('success', 'Ready-to-use Cortex + Firebase PKCE Auth SDK integration guide.', {
+              operation_id: op.operation_id,
+              data: guide,
+            }),
+          ),
+        );
       }
 
       default:

@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AccountApp, McpActivity } from '../../shared/types.ts';
+import type { AccountApp, CustomConsentPage, McpActivity } from '../../shared/types.ts';
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -22,7 +22,7 @@ if (!g.__cortexFirestoreBridge) {
 }
 const bridge = g.__cortexFirestoreBridge;
 
-function isRestQuotaCooldownActive(): boolean {
+export function isRestQuotaCooldownActive(): boolean {
   return Boolean(bridge.restQuotaCooldownUntil && Date.now() < bridge.restQuotaCooldownUntil);
 }
 
@@ -81,6 +81,10 @@ export function rememberUserFirebaseTokens(
   if (opts.refreshToken) {
     getRefreshTokenCache().set(uid, opts.refreshToken);
   }
+}
+
+export function getCachedRefreshTokenForUid(uid: string): string | undefined {
+  return uid ? getRefreshTokenCache().get(uid) : undefined;
 }
 
 function deriveSealKey(signingSecret: Buffer): Buffer {
@@ -713,4 +717,268 @@ export async function deleteSealedCustomRecordFromFirestoreRest(
     return false;
   }
 }
+
+export async function getAccountAppFromFirestoreRest(
+  uid: string,
+  appId: string,
+  idToken: string,
+): Promise<AccountApp | null> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid || !appId) return null;
+  const cleanId = sanitizeDocId(appId);
+  const docUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}/apps/${cleanId}`;
+  try {
+    const res = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) return null;
+    const docData = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+    const f = docData.fields;
+    if (!f) return null;
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(f)) {
+      obj[k] = fromFirestoreValue(v);
+    }
+    if (!obj.id) return null;
+    return {
+      id: String(obj.id),
+      ownerId: String(obj.ownerId || uid),
+      name: String(obj.name || 'Untitled App'),
+      description: String(obj.description || ''),
+      entryFile: String(obj.entryFile || 'index.html'),
+      source: (obj.source as AccountApp['source']) || 'mcp',
+      files: (obj.files as AccountApp['files']) || {},
+      createdAt: Number(obj.createdAt || Date.now()),
+      updatedAt: Number(obj.updatedAt || Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteAccountAppFromFirestoreRest(
+  uid: string,
+  appId: string,
+  idToken: string,
+): Promise<boolean> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid || !appId) return false;
+  const cleanId = sanitizeDocId(appId);
+  const docUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}/apps/${cleanId}`;
+  try {
+    const res = await fetch(docUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    return res.ok || res.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+function parseConsentPageFields(
+  fields: Record<string, FirestoreValue>,
+  fallbackOwnerId = '',
+): CustomConsentPage | null {
+  const obj: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    obj[k] = fromFirestoreValue(v);
+  }
+  if (!obj.id || !obj.name) return null;
+  return {
+    id: String(obj.id),
+    ownerId: String(obj.ownerId || fallbackOwnerId),
+    name: String(obj.name),
+    tagline: String(obj.tagline || ''),
+    description: String(obj.description || ''),
+    ...(typeof obj.logoUrl === 'string' && obj.logoUrl ? { logoUrl: obj.logoUrl } : {}),
+    accentColor: String(obj.accentColor || '#7C68EE'),
+    themeMode:
+      obj.themeMode === 'dark' || obj.themeMode === 'indigo' ? obj.themeMode : 'light',
+    scopes: Array.isArray(obj.scopes) ? obj.scopes.map(String) : ['mcp:tools', 'mcp:apps'],
+    conditions: Array.isArray(obj.conditions) ? obj.conditions.map(String) : [],
+    requireConditionsCheck: Boolean(obj.requireConditionsCheck),
+    redirectUris: Array.isArray(obj.redirectUris) ? obj.redirectUris.map(String) : [],
+    approveLabel: String(obj.approveLabel || 'Approve & Continue'),
+    denyLabel: String(obj.denyLabel || 'Cancel'),
+    ...(typeof obj.termsUrl === 'string' && obj.termsUrl ? { termsUrl: obj.termsUrl } : {}),
+    ...(typeof obj.privacyUrl === 'string' && obj.privacyUrl ? { privacyUrl: obj.privacyUrl } : {}),
+    ...(typeof obj.footerNote === 'string' && obj.footerNote ? { footerNote: obj.footerNote } : {}),
+    designMode: obj.designMode === 'custom_html' ? 'custom_html' : 'visual',
+    ...(typeof obj.customHtml === 'string' && obj.customHtml ? { customHtml: obj.customHtml } : {}),
+    createdAt: Number(obj.createdAt || Date.now()),
+    updatedAt: Number(obj.updatedAt || Date.now()),
+  };
+}
+
+export async function saveConsentPageToFirestoreRest(
+  uid: string,
+  page: CustomConsentPage,
+  idToken: string,
+): Promise<boolean> {
+  if (isRestQuotaCooldownActive()) return false;
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid || !page.id) return false;
+  const cleanId = sanitizeDocId(page.id);
+  const ownerDocName = `${base.docsRoot}/users/${uid}/consentPages/${cleanId}`;
+  const publicDocName = `${base.docsRoot}/publicConsentPages/${cleanId}`;
+  const commitUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}:commit`;
+
+  const buildFields = (existingCreatedAt?: FirestoreValue): Record<string, FirestoreValue> => {
+    const f: Record<string, FirestoreValue> = {
+      id: { stringValue: cleanId },
+      ownerId: { stringValue: uid },
+      name: { stringValue: page.name.slice(0, 120) },
+      tagline: { stringValue: page.tagline.slice(0, 240) },
+      description: { stringValue: page.description.slice(0, 1200) },
+      accentColor: { stringValue: page.accentColor.slice(0, 32) },
+      themeMode: { stringValue: page.themeMode },
+      scopes: toFirestoreValue(page.scopes.slice(0, 20)),
+      conditions: toFirestoreValue(page.conditions.slice(0, 20)),
+      requireConditionsCheck: { booleanValue: Boolean(page.requireConditionsCheck) },
+      redirectUris: toFirestoreValue(page.redirectUris.slice(0, 20)),
+      approveLabel: { stringValue: page.approveLabel.slice(0, 60) },
+      denyLabel: { stringValue: page.denyLabel.slice(0, 60) },
+      designMode: { stringValue: page.designMode },
+    };
+    if (page.logoUrl) f.logoUrl = { stringValue: page.logoUrl.slice(0, 145000) };
+    if (page.termsUrl) f.termsUrl = { stringValue: page.termsUrl.slice(0, 512) };
+    if (page.privacyUrl) f.privacyUrl = { stringValue: page.privacyUrl.slice(0, 512) };
+    if (page.footerNote) f.footerNote = { stringValue: page.footerNote.slice(0, 300) };
+    if (page.customHtml) f.customHtml = { stringValue: page.customHtml.slice(0, 78000) };
+    if (existingCreatedAt) f.createdAt = existingCreatedAt;
+    return f;
+  };
+
+  const upsertSingleDoc = async (docName: string): Promise<boolean> => {
+    const docUrl = `https://firestore.googleapis.com/v1/${docName}`;
+    const existingRes = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    const exists = existingRes.ok;
+    const existingDoc = exists
+      ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
+      : null;
+    const fields = buildFields(existingDoc?.fields?.createdAt);
+    const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
+      { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+    ];
+    if (!exists || !existingDoc?.fields?.createdAt) {
+      updateTransforms.push({ fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' });
+    }
+    const writeRes = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            ...(exists ? { currentDocument: { exists: true } } : { currentDocument: { exists: false } }),
+            update: { name: docName, fields },
+            updateTransforms,
+          },
+        ],
+      }),
+    });
+    return handleRestWriteQuotaCheck(writeRes);
+  };
+
+  try {
+    const [ownerOk, pubOk] = await Promise.all([
+      upsertSingleDoc(ownerDocName),
+      upsertSingleDoc(publicDocName),
+    ]);
+    return ownerOk || pubOk;
+  } catch {
+    return false;
+  }
+}
+
+export async function listConsentPagesFromFirestoreRest(
+  uid: string,
+  idToken: string,
+): Promise<CustomConsentPage[]> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid) return [];
+  const queryUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}:runQuery`;
+  try {
+    const res = await fetch(queryUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'consentPages' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerId' },
+              op: 'EQUAL',
+              value: { stringValue: uid },
+            },
+          },
+          limit: 100,
+        },
+      }),
+    });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{
+      document?: { name: string; fields?: Record<string, FirestoreValue> };
+    }>;
+    const pages: CustomConsentPage[] = [];
+    for (const row of rows) {
+      if (!row.document?.fields) continue;
+      const parsed = parseConsentPageFields(row.document.fields, uid);
+      if (parsed) pages.push(parsed);
+    }
+    return pages.sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch {
+    return [];
+  }
+}
+
+export async function getPublicConsentPageFromFirestoreRest(
+  consentId: string,
+): Promise<CustomConsentPage | null> {
+  const base = getFirestoreBasePaths();
+  if (!base || !consentId) return null;
+  const cleanId = sanitizeDocId(consentId);
+  const cfg = getFirebaseConfig();
+  const keyParam = cfg.apiKey ? `?key=${encodeURIComponent(cfg.apiKey)}` : '';
+  const docUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/publicConsentPages/${cleanId}${keyParam}`;
+  try {
+    const res = await fetch(docUrl);
+    if (!res.ok) return null;
+    const docData = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+    if (!docData.fields) return null;
+    return parseConsentPageFields(docData.fields);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteConsentPageFromFirestoreRest(
+  uid: string,
+  consentId: string,
+  idToken: string,
+): Promise<boolean> {
+  const base = getFirestoreBasePaths();
+  if (!base || !idToken || !uid || !consentId) return false;
+  const cleanId = sanitizeDocId(consentId);
+  const ownerUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/users/${uid}/consentPages/${cleanId}`;
+  const pubUrl = `https://firestore.googleapis.com/v1/${base.docsRoot}/publicConsentPages/${cleanId}`;
+  try {
+    const [r1, r2] = await Promise.all([
+      fetch(ownerUrl, { method: 'DELETE', headers: { Authorization: `Bearer ${idToken}` } }),
+      fetch(pubUrl, { method: 'DELETE', headers: { Authorization: `Bearer ${idToken}` } }),
+    ]);
+    return r1.ok || r1.status === 404 || r2.ok || r2.status === 404;
+  } catch {
+    return false;
+  }
+}
+
 

@@ -4,6 +4,7 @@ import type {
   AccountApp,
   AdminStorageMode,
   AgentPresetId,
+  CortexUserSettings,
   CustomPluginSpec,
   McpActivity,
   McpServerDefinition,
@@ -28,6 +29,7 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
 import { McpHubView } from './components/McpHubView.tsx';
 import { OAuthConsentView } from './components/OAuthConsentView.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
 import { Sidebar, type SidebarTab } from './components/Sidebar.tsx';
 import { TerminalView } from './components/TerminalView.tsx';
 import {
@@ -64,6 +66,16 @@ const PROMPTS_KEY = 'cortex_saved_prompts_v1';
 const USER_NAME_KEY = 'cortex_user_name_v1';
 const LOCAL_APPS_KEY = 'cortex_local_apps_v1';
 const MCP_ACTIVITIES_KEY = 'cortex_mcp_activities_v1';
+const USER_SETTINGS_KEY = 'cortex_user_settings_v1';
+
+const DEFAULT_USER_SETTINGS: CortexUserSettings = {
+  defaultPreset: 'standard',
+  defaultPermission: 'auto',
+  autoPollMcpApps: true,
+  pollIntervalSec: 10,
+  showToolTrajectories: true,
+  compactSidebar: false,
+};
 
 function mergeSessionsList(incoming: SessionState[], existing: SessionState[]): SessionState[] {
   const byId = new Map<string, SessionState>();
@@ -131,8 +143,27 @@ export default function App() {
   const isAdminStorageRoute =
     typeof window !== 'undefined' &&
     window.location.pathname.replace(/\/+$/, '') === '/settings/657';
+  const [userSettings, setUserSettings] = useState<CortexUserSettings>(() => {
+    try {
+      const raw = localStorage.getItem(USER_SETTINGS_KEY);
+      return raw ? { ...DEFAULT_USER_SETTINGS, ...(JSON.parse(raw) as Partial<CortexUserSettings>) } : DEFAULT_USER_SETTINGS;
+    } catch {
+      return DEFAULT_USER_SETTINGS;
+    }
+  });
   const [activeTab, setActiveTab] = useState<SidebarTab>('mcp');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(USER_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CortexUserSettings>;
+        return Boolean(parsed.compactSidebar);
+      }
+    } catch {
+      // Ignore
+    }
+    return false;
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileKeyboardActive, setMobileKeyboardActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -616,7 +647,13 @@ export default function App() {
               byId.set(a.id, a);
             }
           }
-          return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+          const merged = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+          try {
+            localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(merged));
+          } catch {
+            // Ignore
+          }
+          return merged;
         });
       },
       (err) => {
@@ -634,7 +671,17 @@ export default function App() {
       },
     );
 
-    const handleTabFocus = () => {
+    return () => {
+      unsubApps();
+      unsubActs();
+    };
+  }, [authUser, backendStorageMode, isOAuthAuthorizeRoute]);
+
+  // Live HTTP sync for external MCP projects & activities (works in ALL storage modes including device_primary)
+  useEffect(() => {
+    if (!authUser || isOAuthAuthorizeRoute) return;
+
+    const pollNow = () => {
       if (document.visibilityState === 'hidden') return;
       void (async () => {
         try {
@@ -653,7 +700,13 @@ export default function App() {
                   const cur = byId.get(a.id);
                   if (!cur || a.updatedAt >= cur.updatedAt) byId.set(a.id, a);
                 }
-                return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+                const merged = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+                try {
+                  localStorage.setItem(LOCAL_APPS_KEY, JSON.stringify(merged));
+                } catch {
+                  // Ignore
+                }
+                return merged;
               });
             }
           }
@@ -664,21 +717,32 @@ export default function App() {
             }
           }
         } catch {
-          // Ignore focus background sync errors
+          // Ignore focus/poll background sync errors
         }
       })();
     };
 
-    window.addEventListener('focus', handleTabFocus);
-    document.addEventListener('visibilitychange', handleTabFocus);
+    window.addEventListener('focus', pollNow);
+    document.addEventListener('visibilitychange', pollNow);
+
+    const intervalMs = Math.max(5000, (userSettings.pollIntervalSec || 10) * 1000);
+    const shouldInterval =
+      userSettings.autoPollMcpApps &&
+      (activeTab === 'mcp' || activeTab === 'history' || activeTab === 'settings');
+    const timer = shouldInterval ? setInterval(pollNow, intervalMs) : null;
 
     return () => {
-      unsubApps();
-      unsubActs();
-      window.removeEventListener('focus', handleTabFocus);
-      document.removeEventListener('visibilitychange', handleTabFocus);
+      window.removeEventListener('focus', pollNow);
+      document.removeEventListener('visibilitychange', pollNow);
+      if (timer) clearInterval(timer);
     };
-  }, [authUser, isOAuthAuthorizeRoute]);
+  }, [
+    activeTab,
+    authUser,
+    isOAuthAuthorizeRoute,
+    userSettings.autoPollMcpApps,
+    userSettings.pollIntervalSec,
+  ]);
 
   useEffect(() => {
     if (isOAuthAuthorizeRoute) {
@@ -816,13 +880,28 @@ export default function App() {
     void refreshMcpServers(activeSession?.id);
   };
 
+  const handleUpdateUserSettings = (patch: Partial<CortexUserSettings>) => {
+    setUserSettings((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem(USER_SETTINGS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage error
+      }
+      if (typeof patch.compactSidebar === 'boolean') {
+        setSidebarCollapsed(patch.compactSidebar);
+      }
+      return next;
+    });
+  };
+
   const handleNewChat = async () => {
     const res = await fetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        presetId: activeSession?.presetId ?? 'standard',
-        permissionPreset: activeSession?.permissionPreset ?? 'auto',
+        presetId: activeSession?.presetId ?? userSettings.defaultPreset,
+        permissionPreset: activeSession?.permissionPreset ?? userSettings.defaultPermission,
       }),
     });
     const data = (await res.json()) as { session: SessionState };
@@ -1139,7 +1218,9 @@ export default function App() {
       throw new Error(err.error || 'Failed to create token');
     }
     const data = (await res.json()) as { token: string; meta: McpTokenMeta };
-    await saveMcpTokenMetaToFirestore(authUser.uid, data.meta);
+    if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+      await saveMcpTokenMetaToFirestore(authUser.uid, data.meta).catch(() => {});
+    }
     setNewlyMintedToken(data.token);
     setMcpTokens((prev) => [data.meta, ...prev]);
   };
@@ -1151,7 +1232,9 @@ export default function App() {
       method: 'POST',
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    await revokeMcpTokenMetaInFirestore(authUser.uid, tokenId);
+    if (backendStorageMode !== 'device_primary' && !isFirestoreQuotaExhausted()) {
+      await revokeMcpTokenMetaInFirestore(authUser.uid, tokenId).catch(() => {});
+    }
     setMcpTokens((prev) => prev.map((t) => (t.id === tokenId ? { ...t, revoked: true } : t)));
   };
 
@@ -1519,6 +1602,7 @@ export default function App() {
     library: 'Library',
     files: 'Files',
     history: 'History',
+    settings: 'Settings',
   };
 
   return (
@@ -1733,6 +1817,36 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'settings' && (
+            <SettingsView
+              authUser={authUser}
+              authReady={authReady}
+              authLoading={authLoading}
+              darkMode={darkMode}
+              userName={userName}
+              presets={presets}
+              userSettings={userSettings}
+              backendStorageMode={backendStorageMode}
+              accountAppsCount={accountApps.length}
+              onUpdateUserSettings={handleUpdateUserSettings}
+              onUpdateUserName={(cleanName) => {
+                setUserName(cleanName);
+                try {
+                  localStorage.setItem(USER_NAME_KEY, cleanName);
+                } catch {
+                  // Ignore
+                }
+                if (cleanName) {
+                  void handleSaveMemory('user.name', cleanName, 'global');
+                }
+              }}
+              onToggleDarkMode={() => setDarkMode((d) => !d)}
+              onSyncAccountApps={handleSyncAccountApps}
+              onSignIn={handleSignIn}
+              onSignOut={handleSignOut}
+            />
+          )}
+
           {/* Mobile Thumb-Zone Bottom Tab Bar (hidden during active keyboard input & on desktop) */}
           {!mobileKeyboardActive && (
             <nav
@@ -1770,7 +1884,10 @@ export default function App() {
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 className={`flex min-h-[48px] flex-col items-center justify-center gap-0.5 text-[10px] font-medium tracking-tight transition-colors cursor-pointer ${
-                  activeTab === 'explore' || activeTab === 'library' || activeTab === 'history'
+                  activeTab === 'explore' ||
+                  activeTab === 'library' ||
+                  activeTab === 'history' ||
+                  activeTab === 'settings'
                     ? 'text-[#6D5DF6] dark:text-[#A78BFA]'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}

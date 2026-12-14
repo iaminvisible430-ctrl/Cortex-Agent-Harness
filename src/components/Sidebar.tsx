@@ -14,6 +14,7 @@ import {
   Plus,
   Search,
   Server,
+  Settings,
   Sun,
   Terminal,
   Trash2,
@@ -31,7 +32,8 @@ export type SidebarTab =
   | 'mcp'
   | 'library'
   | 'files'
-  | 'history';
+  | 'history'
+  | 'settings';
 
 interface SidebarProps {
   sessions: SessionState[];
@@ -125,6 +127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'library', label: 'Library', icon: Layers },
     { id: 'files', label: 'Files', icon: FolderOpen },
     { id: 'history', label: 'History', icon: History },
+    { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
   const renderPanelContent = (isMobileDrawer: boolean) => (
@@ -375,14 +378,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={onToggleDarkMode}
-            className="rounded-lg p-2 text-slate-500 hover:bg-slate-200/70 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
-            title="Toggle theme"
-          >
-            {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSelectTab('settings')}
+              className={`rounded-lg p-2 cursor-pointer ${
+                activeTab === 'settings'
+                  ? 'bg-white text-[#6D5DF6] shadow-2xs dark:bg-slate-800 dark:text-[#A78BFA]'
+                  : 'text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+              }`}
+              title="Settings"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleDarkMode}
+              className="rounded-lg p-2 text-slate-500 hover:bg-slate-200/70 cursor-pointer dark:text-slate-400 dark:hover:bg-slate-800"
+              title="Toggle theme"
+            >
+              {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
         </aside>
       ) : (
         <aside className="hidden md:flex w-[252px] shrink-0 flex-col border-r border-slate-200/80 bg-[#F7F7F9] dark:border-slate-800 dark:bg-[#0F1420]">
