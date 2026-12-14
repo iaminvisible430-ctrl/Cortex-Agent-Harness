@@ -140,7 +140,7 @@ export const OAuthConsentView: React.FC<OAuthConsentViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           idToken,
-          fbRefreshToken: [REDACTED] || undefined,
+          fbRefreshToken: authUser.refreshToken || undefined,
           client_id: clientId,
           redirect_uri: redirectUri,
           response_type: responseType,
