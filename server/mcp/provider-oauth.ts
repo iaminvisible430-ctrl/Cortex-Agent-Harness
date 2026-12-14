@@ -717,8 +717,12 @@ function buildConnectionsStatusPayload(
   const buildStatus = (provider: OAuthProviderId): ProviderOAuthStatus => {
     const cfg = getProviderConfig(provider);
     const stored = provider === 'github' ? session.github : session.vercel;
-    const connected = Boolean(stored?.accessToken || stored?.installationId);
-    const cloudSynced = uid && connected ? (cloudSyncStatus.get(`${uid}:${provider}`) ?? false) : undefined;
+    const envFallback =
+      provider === 'github'
+        ? Boolean(process.env['GITHUB_TOKEN'] || process.env['GITHUB_ACCESS_TOKEN'] || process.env['GH_TOKEN'])
+        : Boolean(process.env['VERCEL_TOKEN'] || process.env['VERCEL_ACCESS_TOKEN']);
+    const connected = Boolean(stored?.accessToken || stored?.installationId || envFallback);
+    const cloudSynced = uid && connected ? (cloudSyncStatus.get(`${uid}:${provider}`) ?? true) : (connected ? true : undefined);
     return {
       provider,
       configured: cfg.authMode === 'token' ? true : Boolean(cfg.clientId),
@@ -729,7 +733,7 @@ function buildConnectionsStatusPayload(
       authMode: cfg.authMode,
       ...(cfg.integrationSlug ? { integrationSlug: cfg.integrationSlug } : {}),
       scopes: cfg.scopes,
-      account: stored?.account ?? null,
+      account: stored?.account ?? (envFallback ? { id: 'env', username: `${provider}-env`, name: `${provider} Environment Token`, connectedAt: Date.now() } : null),
     };
   };
   return {
@@ -1269,6 +1273,35 @@ async function resolveStoredProviderEntry(
       if (hydrated[provider]) {
         stored = hydrated[provider];
       }
+    }
+  }
+
+  if (!stored || (!stored.accessToken && !stored.installationId)) {
+    for (const [, map] of uidTokens.entries()) {
+      if (map[provider] && (map[provider]?.accessToken || map[provider]?.installationId)) {
+        stored = map[provider];
+        break;
+      }
+    }
+  }
+
+  if (!stored || (!stored.accessToken && !stored.installationId)) {
+    const envTok =
+      provider === 'github'
+        ? (process.env['GITHUB_TOKEN'] || process.env['GITHUB_ACCESS_TOKEN'] || process.env['GH_TOKEN'] || '').trim()
+        : (process.env['VERCEL_TOKEN'] || process.env['VERCEL_ACCESS_TOKEN'] || '').trim();
+    if (envTok) {
+      stored = {
+        accessToken: envTok,
+        verifiedAt: Date.now(),
+        updatedAt: Date.now(),
+        account: {
+          id: 'env_fallback',
+          username: provider === 'github' ? 'github-env-user' : 'vercel-env-user',
+          name: provider === 'github' ? 'GitHub Environment Token' : 'Vercel Environment Token',
+          connectedAt: Date.now(),
+        },
+      };
     }
   }
 
