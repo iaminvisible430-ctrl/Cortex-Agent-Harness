@@ -23,6 +23,7 @@ import {
   deployAppToVercelReal,
   getConnectedProviderTokenAsync,
   getConnectedVercelCredentialsAsync,
+  invalidateProviderTokenIfUnauthorized,
   pushAppToGithubReal,
 } from '../provider-oauth.ts';
 import {
@@ -1459,6 +1460,24 @@ export async function executeCortexCoreTool(
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
+          if (/401|unauthorized|invalid token|not authorized/i.test(msg)) {
+            await invalidateProviderTokenIfUnauthorized('vercel', { req, uid, fbIdToken, clientSessionId, reason: msg });
+            return finishOk(
+              `deploy_to_vercel requires Vercel reconnect`,
+              wrapLegacy(
+                {
+                  ok: false,
+                  error: 'vercel_not_connected',
+                  authRequired: true,
+                  provider: 'vercel',
+                  authorizePage: origin ? `${origin}/oauth/authorize` : '/oauth/authorize',
+                  message: `${msg}. Please reconnect Vercel in Cortex MCP Hub.`,
+                },
+                true,
+              ),
+              { appId: found.id, appName: found.name, detail: msg },
+            );
+          }
           return finishOk(
             `deploy_to_vercel failed for "${found.name}"`,
             wrapLegacy({ ok: false, error: msg }, true),
@@ -1516,6 +1535,24 @@ export async function executeCortexCoreTool(
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'GitHub repository push failed';
+          if (/401|bad credentials|unauthorized|token expired|requires authentication/i.test(msg)) {
+            await invalidateProviderTokenIfUnauthorized('github', { req, uid, fbIdToken, clientSessionId, reason: msg });
+            return finishOk(
+              `push_to_github requires GitHub reconnect`,
+              wrapLegacy(
+                {
+                  ok: false,
+                  error: 'github_not_connected',
+                  authRequired: true,
+                  provider: 'github',
+                  authorizePage: origin ? `${origin}/oauth/authorize` : '/oauth/authorize',
+                  message: `${msg}. Please reconnect GitHub in Cortex MCP Hub.`,
+                },
+                true,
+              ),
+              { appId: found.id, appName: found.name, detail: msg },
+            );
+          }
           return finishOk(
             `push_to_github failed for "${found.name}"`,
             wrapLegacy({ ok: false, error: msg }, true),
@@ -2674,7 +2711,12 @@ export async function executeCortexCoreTool(
           return finishOk(`Synced "${found.name}" to ${pushed.repoUrl}`, wrapStructured(makeToolResult('success', `Synced to ${pushed.repoUrl}`, { operation_id: op.operation_id, data: pushed })), { appId: found.id });
         } catch (err) {
           incMetric('provider_request_errors_total', 1);
-          return trackAndFail('GITHUB_ERROR', err instanceof Error ? err.message : 'GitHub API error', 'provider', { retryable: true });
+          const msg = err instanceof Error ? err.message : 'GitHub API error';
+          if (/401|bad credentials|unauthorized|token expired|requires authentication/i.test(msg)) {
+            await invalidateProviderTokenIfUnauthorized('github', { req, uid, fbIdToken, clientSessionId, reason: msg });
+            return trackAndFail('GITHUB_NOT_CONNECTED', `GitHub token rejected (${msg}). Reconnect GitHub in Cortex MCP Hub.`, 'authentication');
+          }
+          return trackAndFail('GITHUB_ERROR', msg, 'provider', { retryable: true });
         }
       }
 
@@ -2848,7 +2890,12 @@ export async function executeCortexCoreTool(
             { appId: found.id, appName: found.name, detail: record.deployment_url },
           );
         } catch (err) {
-          return trackAndFail('DEPLOYMENT_FAILED', err instanceof Error ? err.message : 'Vercel deployment failed', 'deployment', { retryable: true, appId: found.id });
+          const msg = err instanceof Error ? err.message : 'Vercel deployment failed';
+          if (/401|unauthorized|invalid token|not authorized/i.test(msg)) {
+            await invalidateProviderTokenIfUnauthorized('vercel', { req, uid, fbIdToken, clientSessionId, reason: msg });
+            return trackAndFail('VERCEL_NOT_CONNECTED', `Vercel token rejected (${msg}). Reconnect Vercel in Cortex MCP Hub.`, 'authentication', { appId: found.id });
+          }
+          return trackAndFail('DEPLOYMENT_FAILED', msg, 'deployment', { retryable: true, appId: found.id });
         }
       }
 
@@ -3983,6 +4030,7 @@ export async function executeCortexCoreTool(
             makeToolResult('success', `${isUpdate ? 'Updated' : 'Created'} hosted PKCE consent page "${page.name}".`, {
               operation_id: op.operation_id,
               data: {
+                consent_id: page.id,
                 page,
                 synced_to_cloud: syncedToCloud,
                 sdk_endpoints: buildPkceAuthSdkGuide(baseOrigin, page),

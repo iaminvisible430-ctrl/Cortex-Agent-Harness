@@ -234,7 +234,7 @@ export function registerRuntimeSecret(secret: string | undefined | null): void {
 }
 
 const SECRET_REGEXES: Array<[RegExp, string]> = [
-  [/(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[REDACTED]'],
+  [/(Bearer\s+)(?!ctx_prv_)[A-Za-z0-9._\-+/=]{8,}/gi, '$1[REDACTED]'],
   [/\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{12,})\b/g, '[REDACTED_API_KEY]'],
   [/\b(AIza[0-9A-Za-z\-_]{20,})\b/g, '[REDACTED_GOOGLE_KEY]'],
   [/\b(gh[pousr]_[A-Za-z0-9_]{16,})\b/g, '[REDACTED_GITHUB_TOKEN]'],
@@ -242,7 +242,7 @@ const SECRET_REGEXES: Array<[RegExp, string]> = [
   [/\b(ctx_(?:mcp|oauth|ref|sec|code)_[A-Za-z0-9._\-]+)\b/g, '[REDACTED_CORTEX_TOKEN]'],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
   [/((?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s/]+:)[^@\s]+(@)/gi, '$1[REDACTED]$2'],
-  [/((?:api[_-]?key|secret|password|passwd|token|authorization)\s*[:=]\s*["']?)[^\s"',;}{]{6,}/gi, '$1[REDACTED]'],
+  [/((?:api[_-]?key|secret|password|passwd|(?<!preview_)token|authorization)\s*[:=]\s*["']?)(?!ctx_prv_)[^\s"',;}{]{6,}/gi, '$1[REDACTED]'],
 ];
 
 export function redactString(input: string, extraSecrets: string[] = []): string {

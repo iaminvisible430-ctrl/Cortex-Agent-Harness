@@ -2,6 +2,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AccountApp, CustomConsentPage, McpActivity } from '../../shared/types.ts';
+import { getSharedSigningSecret } from './secret.ts';
+
+const FB_REFRESH_CACHE_PATH = path.join('/tmp', 'cortex-fb-refresh.json');
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -63,8 +66,37 @@ function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> 
 }
 
 function getRefreshTokenCache(): Map<string, string> {
-  if (!bridge.refreshTokenCache) bridge.refreshTokenCache = new Map();
+  if (!bridge.refreshTokenCache) {
+    bridge.refreshTokenCache = new Map();
+    try {
+      if (fs.existsSync(FB_REFRESH_CACHE_PATH)) {
+        const raw = JSON.parse(fs.readFileSync(FB_REFRESH_CACHE_PATH, 'utf8')) as Record<string, string>;
+        const secret = getSharedSigningSecret();
+        for (const [uid, sealed] of Object.entries(raw)) {
+          if (!uid || typeof sealed !== 'string') continue;
+          const unsealed = unsealFirebaseRefreshToken(sealed, secret);
+          if (unsealed) bridge.refreshTokenCache.set(uid, unsealed);
+        }
+      }
+    } catch {
+      // Ignore corrupt or missing cache file
+    }
+  }
   return bridge.refreshTokenCache;
+}
+
+function persistRefreshTokenCache(): void {
+  try {
+    const secret = getSharedSigningSecret();
+    const out: Record<string, string> = {};
+    for (const [uid, token] of getRefreshTokenCache().entries()) {
+      const sealed = sealFirebaseRefreshToken(token, secret);
+      if (sealed) out[uid] = sealed;
+    }
+    fs.writeFileSync(FB_REFRESH_CACHE_PATH, JSON.stringify(out), { mode: 0o600 });
+  } catch {
+    // Ignore read-only environments
+  }
 }
 
 export function rememberUserFirebaseTokens(
@@ -79,7 +111,11 @@ export function rememberUserFirebaseTokens(
     });
   }
   if (opts.refreshToken) {
-    getRefreshTokenCache().set(uid, opts.refreshToken);
+    const prev = getRefreshTokenCache().get(uid);
+    if (prev !== opts.refreshToken) {
+      getRefreshTokenCache().set(uid, opts.refreshToken);
+      persistRefreshTokenCache();
+    }
   }
 }
 
@@ -164,8 +200,9 @@ export async function resolveFirebaseIdTokenForUid(
       idToken: data.id_token,
       expiresAt: Date.now() + ttlMs,
     });
-    if (data.refresh_token) {
+    if (data.refresh_token && data.refresh_token !== refreshToken) {
       getRefreshTokenCache().set(uid, data.refresh_token);
+      persistRefreshTokenCache();
     }
     return data.id_token;
   } catch {
@@ -511,6 +548,7 @@ export async function saveSealedProviderRecordToFirestoreRest(
   sealedValue: string,
   idToken: string,
 ): Promise<boolean> {
+  if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
   if (!base || !idToken || !uid || sealedValue.length > 3900) return false;
   const cleanId = sanitizeDocId(`oauth_${provider}`);
@@ -526,6 +564,11 @@ export async function saveSealedProviderRecordToFirestoreRest(
     const existingDoc = exists
       ? ((await existingRes.json()) as { fields?: Record<string, FirestoreValue> })
       : null;
+
+    if (exists && existingDoc?.fields) {
+      const existingVal = fromFirestoreValue(existingDoc.fields.value);
+      if (existingVal === sealedValue) return true;
+    }
 
     const fields: Record<string, FirestoreValue> = {
       id: { stringValue: cleanId },
@@ -564,8 +607,14 @@ export async function saveSealedProviderRecordToFirestoreRest(
         ],
       }),
     });
-    return await handleRestWriteQuotaCheck(writeRes);
-  } catch {
+    const ok = await handleRestWriteQuotaCheck(writeRes);
+    if (!ok) {
+      const errText = await writeRes.text().catch(() => '');
+      console.warn(`[firestore-rest] Failed saving oauth_${provider} (${writeRes.status}): ${errText.slice(0, 200)}`);
+    }
+    return ok;
+  } catch (err) {
+    console.warn(`[firestore-rest] Error saving oauth_${provider}:`, err instanceof Error ? err.message : err);
     return false;
   }
 }
