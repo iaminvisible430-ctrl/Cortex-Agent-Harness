@@ -78,7 +78,7 @@ service cloud.firestore {
         && isValidId(data.id)
         && data.ownerId == userId
         && data.key is string && data.key.size() >= 1 && data.key.size() <= 128
-        && data.value is string && data.value.size() <= 4000
+        && data.value is string && data.value.size() <= 12000
         && data.pinned is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;

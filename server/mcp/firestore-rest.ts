@@ -550,7 +550,7 @@ export async function saveSealedProviderRecordToFirestoreRest(
 ): Promise<boolean> {
   if (isRestQuotaCooldownActive()) return false;
   const base = getFirestoreBasePaths();
-  if (!base || !idToken || !uid || sealedValue.length > 4000) return false;
+  if (!base || !idToken || !uid || sealedValue.length > 12000) return false;
   const cleanId = sanitizeDocId(`oauth_${provider}`);
   const docName = `${base.docsRoot}/users/${uid}/memories/${cleanId}`;
   const docUrl = `https://firestore.googleapis.com/v1/${docName}`;
