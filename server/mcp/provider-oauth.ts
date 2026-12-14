@@ -1316,7 +1316,26 @@ export async function connectVercelWithTokenAsync(
     account,
   };
 
-  const existing = readProviderSession(req, opts?.uid, clientSessionId);
+  if (!opts?.uid) {
+    throw new Error('Sign in to your Cortex account before connecting Vercel. Account-bound provider access requires durable storage.');
+  }
+  const idToken = opts.fbIdToken || (await resolveFirebaseIdTokenForUid(opts.uid));
+  if (!idToken) {
+    throw new Error('Firebase session could not be renewed. Sign in to Cortex again, then retry Vercel connection.');
+  }
+  const persisted = await saveSealedProviderRecordToFirestoreRest(
+    opts.uid,
+    'vercel',
+    sealAesJson(stored),
+    idToken,
+  );
+  if (!persisted) {
+    throw new Error(
+      'Vercel authorization succeeded, but Cortex could not save the connection to Firestore. Check Firebase configuration, account verification, and Firestore rules; no connected state was reported.',
+    );
+  }
+
+  const existing = readProviderSession(req, opts.uid, clientSessionId);
   const updated: ProviderSessionRecord = {
     ...existing,
     vercel: stored,
@@ -1328,21 +1347,9 @@ export async function connectVercelWithTokenAsync(
   curCs.updatedAt = Date.now();
   clientSessionTokens.set(clientSessionId, curCs);
 
-  if (opts?.uid) {
-    const curUidMap = uidTokens.get(opts.uid) ?? {};
-    curUidMap.vercel = stored;
-    uidTokens.set(opts.uid, curUidMap);
-
-    const idToken = opts.fbIdToken || (await resolveFirebaseIdTokenForUid(opts.uid));
-    if (idToken) {
-      await saveSealedProviderRecordToFirestoreRest(
-        opts.uid,
-        'vercel',
-        sealAesJson(stored),
-        idToken,
-      );
-    }
-  }
+  const curUidMap = uidTokens.get(opts.uid) ?? {};
+  curUidMap.vercel = stored;
+  uidTokens.set(opts.uid, curUidMap);
 
   clearLastProviderError('vercel', ownerCtx);
   writeProviderSessionCookie(res, req, updated);
