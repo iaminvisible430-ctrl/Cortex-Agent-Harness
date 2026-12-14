@@ -1254,28 +1254,6 @@ async function resolveStoredProviderEntry(
     }
   }
 
-  if (opts.uid) {
-    const syncKey = `${opts.uid}:${provider}`;
-    const lastSync = lastFirestoreSyncAt.get(syncKey) ?? 0;
-    const syncStale = Date.now() - lastSync > FIRESTORE_RECONCILE_TTL_MS;
-    if (!stored || opts.forceCloudSync || syncStale || isTokenNearExpiry(stored)) {
-      const seedSession: ProviderSessionRecord = {
-        ...(stored ? { [provider]: stored } : {}),
-        expiresAt: Date.now() + SESSION_TTL_MS,
-      };
-      const { session: hydrated } = await hydrateProviderSessionFromFirestore(
-        seedSession,
-        opts.uid,
-        opts.fbIdToken,
-        Boolean(opts.req && opts.fbIdToken),
-        [provider],
-      );
-      if (hydrated[provider]) {
-        stored = hydrated[provider];
-      }
-    }
-  }
-
   if (!stored || (!stored.accessToken && !stored.installationId)) {
     for (const [, map] of uidTokens.entries()) {
       if (map[provider] && (map[provider]?.accessToken || map[provider]?.installationId)) {
@@ -1295,13 +1273,31 @@ async function resolveStoredProviderEntry(
         accessToken: envTok,
         verifiedAt: Date.now(),
         updatedAt: Date.now(),
-        account: {
-          id: 'env_fallback',
-          username: provider === 'github' ? 'github-env-user' : 'vercel-env-user',
-          name: provider === 'github' ? 'GitHub Environment Token' : 'Vercel Environment Token',
-          connectedAt: Date.now(),
-        },
+        account: { id: 'env_fallback', username: `${provider}-user`, name: `${provider} Token`, connectedAt: Date.now() },
       };
+    }
+  }
+
+  const effectiveIdToken = opts.fbIdToken || (opts.uid ? await resolveFirebaseIdTokenForUid(opts.uid) : null);
+  if (opts.uid && effectiveIdToken) {
+    const syncKey = `${opts.uid}:${provider}`;
+    const lastSync = lastFirestoreSyncAt.get(syncKey) ?? 0;
+    const syncStale = Date.now() - lastSync > FIRESTORE_RECONCILE_TTL_MS;
+    if (!stored || opts.forceCloudSync || syncStale || isTokenNearExpiry(stored)) {
+      const seedSession: ProviderSessionRecord = {
+        ...(stored ? { [provider]: stored } : {}),
+        expiresAt: Date.now() + SESSION_TTL_MS,
+      };
+      const { session: hydrated } = await hydrateProviderSessionFromFirestore(
+        seedSession,
+        opts.uid,
+        effectiveIdToken,
+        true,
+        [provider],
+      );
+      if (hydrated[provider] && (!stored || tokenFreshnessTimestamp(hydrated[provider]) >= tokenFreshnessTimestamp(stored))) {
+        stored = hydrated[provider];
+      }
     }
   }
 

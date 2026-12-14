@@ -20,6 +20,9 @@ const holder = g.__cortexSharedSecretHolder;
  * Prefers MCP_SIGNING_SECRET env var for cross-instance permanence on Vercel serverless,
  * with a cached /tmp key fallback when unset.
  */
+const DETERMINISTIC_APP_SEED =
+  'cortex_secret_seed:praxis-fountain-flsxp:AIzaSyAiLEkxDBiMImHlC440aYRBkR4je8mYBeo:1:716536974885:web:685fcb3459a06f9a5279cc';
+
 export function getSharedSigningSecret(): Buffer {
   const envSecret =
     process.env.MCP_SIGNING_SECRET?.trim() ||
@@ -43,14 +46,14 @@ export function getSharedSigningSecret(): Buffer {
   } catch {
     // Ignore ephemeral filesystem read errors
   }
-  const generated = randomBytes(32);
-  holder.sharedSigningSecret = generated;
+  const deterministicKey = createHash('sha256').update(DETERMINISTIC_APP_SEED, 'utf8').digest();
+  holder.sharedSigningSecret = deterministicKey;
   try {
-    fs.writeFileSync(KEY_FILE_PATH, generated.toString('hex'), { mode: 0o600 });
+    fs.writeFileSync(KEY_FILE_PATH, deterministicKey.toString('hex'), { mode: 0o600 });
   } catch {
     // Ignore read-only environments
   }
-  return generated;
+  return deterministicKey;
 }
 
 export function isPersistentSigningSecretConfigured(): boolean {

@@ -46,18 +46,38 @@ async function handleRestWriteQuotaCheck(res: Response): Promise<boolean> {
   return false;
 }
 
+const DEFAULT_FIREBASE_APPLET_CONFIG: FirebaseAppletConfig = {
+  projectId: 'praxis-fountain-flsxp',
+  apiKey: 'AIzaSyAiLEkxDBiMImHlC440aYRBkR4je8mYBeo',
+  firestoreDatabaseId: 'ai-studio-deepseekharnesss-5263952d-b925-4bea-84f2-245d810b7862',
+};
+
 function getFirebaseConfig(): FirebaseAppletConfig {
-  if (bridge.config) return bridge.config;
+  if (bridge.config && bridge.config.projectId && bridge.config.apiKey) return bridge.config;
+  let parsed: FirebaseAppletConfig = {};
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (fs.existsSync(cfgPath)) {
-      bridge.config = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
-      return bridge.config;
+      parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
     }
   } catch {
     // Ignore missing config
   }
-  return {};
+  const merged: FirebaseAppletConfig = {
+    ...DEFAULT_FIREBASE_APPLET_CONFIG,
+    ...parsed,
+    ...(process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID
+      ? { projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID }
+      : {}),
+    ...(process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY
+      ? { apiKey: process.env.FIREBASE_WEB_API_KEY || process.env.VITE_FIREBASE_API_KEY }
+      : {}),
+    ...(process.env.FIRESTORE_DATABASE_ID || process.env.VITE_FIRESTORE_DATABASE_ID
+      ? { firestoreDatabaseId: process.env.FIRESTORE_DATABASE_ID || process.env.VITE_FIRESTORE_DATABASE_ID }
+      : {}),
+  };
+  bridge.config = merged;
+  return merged;
 }
 
 function getIdTokenCache(): Map<string, { idToken: string; expiresAt: number }> {
